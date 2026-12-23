@@ -2,6 +2,8 @@
 
 All Information here: https://earthtiles.motfe.net
 
+This fork changes how the Tiles are generating, altering the way water is generated and adding the option to parallelize the Qgis generation 
+
 ## Sources:
 
 OSM data:
