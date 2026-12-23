@@ -282,6 +282,19 @@ Public Class SettingsWindow
         Me.Focus()
     End Sub
 
+    Private Sub Btn_PathToOsmium_Click(sender As Object, e As RoutedEventArgs)
+        Dim OsmiumFileDialog As New CommonOpenFileDialog With {
+            .IsFolderPicker = False,
+            .DefaultFileName = "osmium.exe",
+            .InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        }
+        OsmiumFileDialog.Filters.Add(New CommonFileDialogFilter("Executables", "exe"))
+        If OsmiumFileDialog.ShowDialog() = CommonFileDialogResult.Ok Then
+            txb_PathToOsmium.Text = OsmiumFileDialog.FileName
+        End If
+        Me.Focus()
+    End Sub
+
     Private Sub Btn_PathToPBF_Click(sender As Object, e As RoutedEventArgs)
         Dim PBFFileDialog As New CommonOpenFileDialog With {
             .IsFolderPicker = False,
@@ -365,6 +378,7 @@ Public Class SettingsWindow
         If WorldSettings.PathToMinutor IsNot Nothing Then
             txb_PathToMinutor.Text = WorldSettings.PathToMinutor
         End If
+        txb_PathToOsmium.Text = If(TilesSettings.PathToOsmium, "")
         txb_PathToPBF.Text = WorldSettings.PathToPBF
         txb_PathToExport.Text = TilesSettings.PathToExport
         If WorldSettings.PathToExport IsNot Nothing Then
@@ -531,6 +545,15 @@ Public Class SettingsWindow
             End If
         End If
 
+        Dim maxQgisVal As Int32 = 2
+        If Not String.IsNullOrEmpty(TilesSettings.MaxParallelQGIS) AndAlso Int32.TryParse(TilesSettings.MaxParallelQGIS, maxQgisVal) AndAlso maxQgisVal >= 1 AndAlso maxQgisVal <= 8 Then
+            cbb_MaxParallelQGIS.SelectedValue = maxQgisVal.ToString()
+            cbb_MaxParallelQGIS.Text = maxQgisVal.ToString()
+        Else
+            cbb_MaxParallelQGIS.SelectedValue = "2"
+            cbb_MaxParallelQGIS.Text = "2"
+        End If
+
         chb_ParallelWorldPainterGenerations.IsChecked = TilesSettings.ParallelWorldPainterGenerations
         If WorldSettings.ParallelWorldPainterGenerations IsNot Nothing Then
             chb_ParallelWorldPainterGenerations.IsChecked = WorldSettings.ParallelWorldPainterGenerations
@@ -564,6 +587,7 @@ Public Class SettingsWindow
         If WorldSettings.keepWorldPainterFiles IsNot Nothing Then
             chb_keepWorldPainter.IsChecked = WorldSettings.keepWorldPainterFiles
         End If
+        chb_keepQgisWorkers.IsChecked = TilesSettings.keepQgisWorkers
         chb_minutor.IsChecked = TilesSettings.minutor
         If WorldSettings.minutor IsNot Nothing Then
             chb_minutor.IsChecked = WorldSettings.minutor
@@ -726,11 +750,15 @@ Public Class SettingsWindow
         If File.Exists(txb_PathToMinutor.Text) Then
             LocalTilesSettings.PathToMinutor = txb_PathToMinutor.Text
         End If
+        If File.Exists(txb_PathToOsmium.Text) Then
+            LocalTilesSettings.PathToOsmium = txb_PathToOsmium.Text
+        End If
         If Directory.Exists(txb_PathToExport.Text) Then
             LocalTilesSettings.PathToExport = txb_PathToExport.Text
         End If
         LocalTilesSettings.Theme = ClassWorker.GetTilesSettings.Theme
         LocalTilesSettings.NumberOfCores = cbb_NumberOfCores.Text
+        LocalTilesSettings.MaxParallelQGIS = If(String.IsNullOrEmpty(cbb_MaxParallelQGIS.Text), "2", cbb_MaxParallelQGIS.Text)
         LocalTilesSettings.ParallelWorldPainterGenerations = CBool(chb_ParallelWorldPainterGenerations.IsChecked)
         LocalTilesSettings.keepPbfFile = CBool(chb_keepPbfFiles.IsChecked)
         LocalTilesSettings.reUsePbfFile = CBool(chb_reUsePbfFiles.IsChecked)
@@ -739,6 +767,7 @@ Public Class SettingsWindow
         LocalTilesSettings.keepImageFiles = CBool(chb_keepImages.IsChecked)
         LocalTilesSettings.reUseImageFiles = CBool(chb_reUseImages.IsChecked)
         LocalTilesSettings.keepWorldPainterFiles = CBool(chb_keepWorldPainter.IsChecked)
+        LocalTilesSettings.keepQgisWorkers = CBool(chb_keepQgisWorkers.IsChecked)
         LocalTilesSettings.minutor = CBool(chb_minutor.IsChecked)
         LocalTilesSettings.cmdVisibility = CBool(chb_CmdVisibility.IsChecked)
         LocalTilesSettings.cmdPause = CBool(chb_CmdPause.IsChecked)

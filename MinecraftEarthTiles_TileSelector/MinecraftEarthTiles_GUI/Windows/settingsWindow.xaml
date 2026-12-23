@@ -117,6 +117,11 @@
                                         <Button DockPanel.Dock="Right" x:Name="btn_PathToMinutor" Content="..." Click="Btn_PathToMinutor_Click"/>
                                         <TextBox x:Name="txb_PathToMinutor" IsReadOnly="True" />
                                     </DockPanel>
+                                    <Label x:Name="lbl_PathToOsmium" Content="Path to &quot;osmium.exe&quot; (optional, faster parallel OSM)"/>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" x:Name="btn_PathToOsmium" Content="..." Click="Btn_PathToOsmium_Click"/>
+                                        <TextBox x:Name="txb_PathToOsmium" IsReadOnly="True" />
+                                    </DockPanel>
                                 </StackPanel>
                             </GroupBox>
                             <GroupBox Header="Data" Margin="10">
@@ -464,6 +469,7 @@
                                     <CheckBox x:Name="chb_keepImages" Content="Keep images for each Tile" IsChecked="false"/>
                                     <CheckBox x:Name="chb_reUseImages" Content="Re-use images for each Tile" IsChecked="false"/>
                                     <CheckBox x:Name="chb_keepWorldPainter" Content="Keep WorldPainter files for each Tile" IsChecked="false"/>
+                                    <CheckBox x:Name="chb_keepQgisWorkers" Content="Keep temporary QGIS worker folders" IsChecked="false"/>
                                     <CheckBox x:Name="chb_minutor" Content="Generate Image at the end" IsChecked="true"/>
                                 </StackPanel>
                             </GroupBox>
@@ -490,7 +496,18 @@
                                         <ComboBoxItem Content="15"/>
                                         <ComboBoxItem Content="16"/>
                                     </ComboBox>
-                                    <CheckBox x:Name="chb_ParallelWorldPainterGenerations" Content="Allow parallel WorldPainter generations" IsChecked="true"/>
+                                    <Label x:Name="lbl_MaxParallelQGIS" Content="Max parallel QGIS instances (isolated workspaces)"/>
+                                    <ComboBox x:Name="cbb_MaxParallelQGIS">
+                                        <ComboBoxItem Content="1"/>
+                                        <ComboBoxItem IsSelected="True" Content="2"/>
+                                        <ComboBoxItem Content="3"/>
+                                        <ComboBoxItem Content="4"/>
+                                        <ComboBoxItem Content="5"/>
+                                        <ComboBoxItem Content="6"/>
+                                        <ComboBoxItem Content="7"/>
+                                        <ComboBoxItem Content="8"/>
+                                    </ComboBox>
+                                    <CheckBox x:Name="chb_ParallelWorldPainterGenerations" Content="Allow parallel WorldPainter generations" IsChecked="False"/>
                                     <CheckBox x:Name="chb_CmdVisibility" Content="Show cmd prompt during generation" IsChecked="False"/>
                                     <CheckBox x:Name="chb_CmdPause" Content="Pause cmd after each step *" IsChecked="False"/>
                                     <TextBlock TextWrapping="Wrap" Foreground="Red" Text="* Warning, this will not be a continuous generation. You have to close each cmd window manually."/>

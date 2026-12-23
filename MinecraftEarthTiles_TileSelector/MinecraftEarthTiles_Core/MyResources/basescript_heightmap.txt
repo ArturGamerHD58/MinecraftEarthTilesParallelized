@@ -1,82 +1,48 @@
-﻿	latDir = tile[0:1]
-	latNumber = float(tile[1:3])
-	longDir = tile[3:4]
-	longNumber = float(tile[4:7])
+	target_tiles = tiles if 'tiles' in locals() or 'tiles' in globals() else [tile]
 
-	if latDir == "N":
-		yMax = latNumber + 1
-	elif latDir == "S":
-		yMax = (latNumber - 1) * -1
-	else:
-		yMax = 0
+	project = QgsProject.instance()
+	root = project.layerTreeRoot()
+	for lyr in project.mapLayers().values():
+		n = root.findLayer(lyr.id())
+		if n is not None:
+			show = lyr.name().startswith("heightmap_source") or lyr.name().startswith("heightmap_background")
+			n.setItemVisibilityChecked(Qt.Checked if show else Qt.Unchecked)
 
-	yMin = yMax - ( 1 * TilesPerMap )
-
-	if longDir == "E":
-		xMin = longNumber
-	elif longDir == "W":
-		xMin = longNumber * -1
-	else:
-		xMax = 0
-
-	xMax = xMin + ( 1 * TilesPerMap )
-
-	#create missing folders
-	folder = path + 'image_exports/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
-	folder = path + 'image_exports/' + tile + '/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
-
-	##################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("heightmap_source"):
-			layers.append(layer)
-		elif layer.name().startswith("heightmap_background"):
-			layers.append(layer)
-
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
 	layout = QgsPrintLayout(project)
 	layout.initializeDefaults()
+	layout.pageCollection().page(0).setPageSize(QgsLayoutSize(scale, scale, QgsUnitTypes.LayoutPixels))
 
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
+	map_item = QgsLayoutItemMap(layout)
+	map_item.setRect(0, 0, scale, scale)
+	map_item.attemptMove(QgsLayoutPoint(0, 0, QgsUnitTypes.LayoutPixels))
+	map_item.attemptResize(QgsLayoutSize(scale, scale, QgsUnitTypes.LayoutPixels))
+	layout.addLayoutItem(map_item)
 
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
 	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
+	export_settings = QgsLayoutExporter.ImageExportSettings()
+	export_settings.imageSize = QSize(scale, scale)
+	ctx = QgsLayoutRenderContext(layout)
+	ctx.setFlag(ctx.FlagAntialiasing, False)
+	export_settings.flags = ctx.flags()
 
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
+	exports_root = path + 'image_exports/'
+	if not os.path.exists(exports_root):
+		os.makedirs(exports_root)
 
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '.png', settings)
-	assert ret==0
+	for cur_tile in target_tiles:
+		latDir = cur_tile[0:1]
+		latNumber = float(cur_tile[1:3])
+		longDir = cur_tile[3:4]
+		longNumber = float(cur_tile[4:7])
+		yMax = (latNumber + 1) if latDir == "N" else ((latNumber - 1) * -1 if latDir == "S" else 0)
+		yMin = yMax - (1 * TilesPerMap)
+		xMin = longNumber if longDir == "E" else (longNumber * -1 if longDir == "W" else 0)
+		xMax = xMin + (1 * TilesPerMap)
+
+		tile_folder = exports_root + cur_tile + '/'
+		if not os.path.exists(tile_folder):
+			os.makedirs(tile_folder)
+
+		map_item.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
+		ret = exporter.exportToImage(tile_folder + cur_tile + '.png', export_settings)
+		assert ret == 0

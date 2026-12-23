@@ -121,7 +121,8 @@
                             </TransformGroup>
                         </Grid.LayoutTransform>
                         <Image x:Name="img_Background" Source="../MyResources/terrain.jpg" Width="1440" Height="720" MinWidth="1440" MinHeight="720"  Margin="0,0,0,0" VerticalAlignment="Top" HorizontalAlignment="Left"/>
-                        <Grid Name="CheckBoxes" Width="1440" Height="720" MinWidth="1440" MinHeight="720" Margin="0,0,0,0" VerticalAlignment="Top" HorizontalAlignment="Left" />
+                        <Image x:Name="img_TileOverlay" Width="1440" Height="720" MinWidth="1440" MinHeight="720" Margin="0,0,0,0" VerticalAlignment="Top" HorizontalAlignment="Left" Stretch="None" SnapsToDevicePixels="True" MouseLeftButtonDown="TileOverlay_MouseLeftButtonDown" MouseMove="TileOverlay_MouseMove"/>
+                        <Grid Name="CheckBoxes" Width="1440" Height="720" MinWidth="1440" MinHeight="720" Margin="0,0,0,0" VerticalAlignment="Top" HorizontalAlignment="Left" IsHitTestVisible="False" />
                     </Grid>
                     <StackPanel.LayoutTransform>
                         <ScaleTransform ScaleX="{Binding ElementName=ZoomSlider, Path=Value}" ScaleY="{Binding ElementName=ZoomSlider, Path=Value}" />

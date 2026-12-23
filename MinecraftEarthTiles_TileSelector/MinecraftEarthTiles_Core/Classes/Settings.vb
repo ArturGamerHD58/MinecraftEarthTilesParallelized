@@ -176,6 +176,7 @@ Public Class Settings
         animalSpawner = True
         riversBoolean = True
         rivers = "Major"
+        waterBodies = "Major"
         streams = False
         volcanos = True
         shrubs = True

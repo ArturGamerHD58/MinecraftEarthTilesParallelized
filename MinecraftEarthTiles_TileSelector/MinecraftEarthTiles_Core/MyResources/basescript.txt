@@ -1,1660 +1,483 @@
-﻿	latDir = tile[0:1]
-	latNumber = float(tile[1:3])
-	longDir = tile[3:4]
-	longNumber = float(tile[4:7])
+	import shutil
+	import struct
+	from PyQt5.QtGui import QImage, QColor
 
-	if latDir == "N":
-		yMax = latNumber + 1
-	elif latDir == "S":
-		yMax = (latNumber - 1) * -1
-	else:
-		yMax = 0
+	try:
+		import numpy as np
+		_HAS_NUMPY = True
+	except Exception:
+		_HAS_NUMPY = False
 
-	yMin = yMax - ( 1 * TilesPerMap )
+	target_tiles = tiles if 'tiles' in locals() or 'tiles' in globals() else [tile]
+	use_bathymetry_addon = (globals().get('useBathymetry', locals().get('useBathymetry', 'False')) == 'True')
+	use_ores = (globals().get('useOres', locals().get('useOres', 'True')) == 'True')
+	use_borders = (globals().get('borders', locals().get('borders', 'True')) == 'True')
+	use_state_borders = (globals().get('useStateBorders', locals().get('useStateBorders', 'True')) == 'True')
+	use_streams = (globals().get('useStreams', locals().get('useStreams', 'True')) == 'True')
+	use_aerodrome = (globals().get('useAerodrome', locals().get('useAerodrome', 'True')) == 'True')
+	use_roads = (globals().get('useRoads', locals().get('useRoads', 'True')) == 'True')
+	water_prefix = globals().get('waterBodies', locals().get('waterBodies', 'water'))
+	if water_prefix not in ('water', 'water_lakes'):
+		water_prefix = 'water'
 
-	if longDir == "E":
-		xMin = longNumber
-	elif longDir == "W":
-		xMin = longNumber * -1
-	else:
-		xMax = 0
+	def _query_qix(qix_bytes, qx0, qy0, qx1, qy1):
+		if qix_bytes[:3] != b"SQT":
+			raise ValueError("Invalid .qix header")
+		endian = "<" if qix_bytes[3] in (1, ord('L')) else ">"
+		out_fids = []
+		mv = memoryview(qix_bytes)
+		unpack_hdr = struct.Struct(endian + "iddddi").unpack_from
+		unpack_i = struct.Struct(endian + "i").unpack_from
 
-	xMax = xMin + ( 1 * TilesPerMap )
+		def _visit(pos):
+			sub_bytes, bxmin, bymin, bxmax, bymax, n_shp = unpack_hdr(mv, pos)
+			children_start = pos + 44 + 4 * n_shp
+			next_sibling = children_start + sub_bytes
+			if bxmax < qx0 or bxmin > qx1 or bymax < qy0 or bymin > qy1:
+				return next_sibling
+			if n_shp > 0:
+				out_fids.extend(struct.unpack_from(endian + str(n_shp) + "i", mv, pos + 40))
+			n_sub = unpack_i(mv, pos + 40 + 4 * n_shp)[0]
+			p = children_start
+			for _ in range(n_sub):
+				p = _visit(p)
+			return next_sibling
 
-	#create missing folders
-	folder = path + 'image_exports/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
-	folder = path + 'image_exports/' + tile + '/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
+		_visit(16)
+		return out_fids
 
-	##################################################################################
+	def _sh_clip_halfplane(pts, axis, bound, is_min):
+		if len(pts) == 0:
+			return pts
+		vals = pts[:, axis]
+		inside = (vals >= bound) if is_min else (vals <= bound)
+		if np.all(inside):
+			return pts
+		if not np.any(inside):
+			return np.empty((0, 2), dtype=np.float64)
+		prev_pts = np.roll(pts, 1, axis=0)
+		prev_vals = prev_pts[:, axis]
+		prev_in = np.roll(inside, 1)
+		cross_idx = np.flatnonzero(prev_in ^ inside)
+		dv = vals[cross_idx] - prev_vals[cross_idx]
+		t = np.where(dv != 0.0, (bound - prev_vals[cross_idx]) / dv, 0.0)
+		inter = prev_pts[cross_idx] + t[:, None] * (pts[cross_idx] - prev_pts[cross_idx])
+		inter[:, axis] = bound
+		n = len(pts)
+		mask = np.zeros(2 * n, dtype=bool)
+		mask[2 * cross_idx] = True
+		in_idx = np.flatnonzero(inside)
+		mask[2 * in_idx + 1] = True
+		buf = np.empty((2 * n, 2), dtype=np.float64)
+		buf[2 * cross_idx] = inter
+		buf[2 * in_idx + 1] = pts[in_idx]
+		return buf[mask]
 
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
+	def _sh_clip_rect(pts, x0, y0, x1, y1):
+		if len(pts) > 1 and pts[0, 0] == pts[-1, 0] and pts[0, 1] == pts[-1, 1]:
+			pts = pts[:-1]
+		if len(pts) < 3:
+			return None
+		pts = _sh_clip_halfplane(pts, 0, x0, True)
+		if len(pts) < 3:
+			return None
+		pts = _sh_clip_halfplane(pts, 0, x1, False)
+		if len(pts) < 3:
+			return None
+		pts = _sh_clip_halfplane(pts, 1, y0, True)
+		if len(pts) < 3:
+			return None
+		pts = _sh_clip_halfplane(pts, 1, y1, False)
+		if len(pts) < 3:
+			return None
+		if (np.all(pts[:, 0] == x0) or np.all(pts[:, 0] == x1) or np.all(pts[:, 1] == y0) or np.all(pts[:, 1] == y1)):
+			return None
+		closed = np.empty((len(pts) + 1, 2), dtype=np.float64)
+		closed[:-1] = pts
+		closed[-1] = pts[0]
+		return closed
 
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
+	def _point_in_ring_np(px, py, ring):
+		x1 = ring[:-1, 0]
+		y1 = ring[:-1, 1]
+		x2 = ring[1:, 0]
+		y2 = ring[1:, 1]
+		cond = (y1 > py) != (y2 > py)
+		if not np.any(cond):
+			return False
+		x_int = x1[cond] + (py - y1[cond]) * (x2[cond] - x1[cond]) / (y2[cond] - y1[cond])
+		return bool(np.count_nonzero(px < x_int) & 1)
 
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("slope"):
-			layers.append(layer)
+	def _build_clipped_wkb_geoms(shp_path, qx0, qy0, qx1, qy1, cache_dict):
+		base = os.path.splitext(shp_path)[0]
+		if base not in cache_dict:
+			with open(base + ".qix", "rb") as fq:
+				qix_b = fq.read()
+			with open(base + ".shx", "rb") as fs:
+				shx_arr = np.frombuffer(fs.read()[100:], dtype=">u4").reshape(-1, 2).copy()
+			cache_dict[base] = (qix_b, shx_arr)
+		qix_b, shx_arr = cache_dict[base]
 
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
+		fids = _query_qix(qix_b, qx0, qy0, qx1, qy1)
+		if not fids:
+			return []
+		fids.sort()
+		geoms = []
+		with open(shp_path, "rb") as fshp:
+			for fid in fids:
+				if fid < 0 or fid >= len(shx_arr):
+					continue
+				off = int(shx_arr[fid, 0]) * 2
+				fshp.seek(off + 8)
+				hdr = fshp.read(44)
+				if len(hdr) < 44:
+					continue
+				stype, xmin, ymin, xmax, ymax, nparts, npts = struct.unpack("<iddddii", hdr)
+				if stype not in (5, 15, 25) or nparts <= 0 or npts < 4:
+					continue
+				if xmax < qx0 or xmin > qx1 or ymax < qy0 or ymin > qy1:
+					continue
+				parts = np.frombuffer(fshp.read(4 * nparts), dtype="<i4")
+				pts_all = np.frombuffer(fshp.read(16 * npts), dtype="<f8").reshape(npts, 2)
 
-	project = QgsProject().instance()
+				if nparts == 1 and xmin >= qx0 and xmax <= qx1 and ymin >= qy0 and ymax <= qy1:
+					r_c = np.ascontiguousarray(pts_all, dtype="<f8")
+					g = QgsGeometry()
+					g.fromWkb(struct.pack("<BIII", 1, 3, 1, npts) + r_c.tobytes())
+					geoms.append(g)
+					continue
+
+				fully_inside = (xmin >= qx0 and xmax <= qx1 and ymin >= qy0 and ymax <= qy1)
+				cw_rings = []
+				ccw_rings = []
+				for p_idx in range(nparts):
+					s = int(parts[p_idx])
+					e = int(parts[p_idx + 1]) if (p_idx + 1) < nparts else npts
+					if (e - s) < 4:
+						continue
+					ring = pts_all[s:e]
+					if not fully_inside:
+						rx0, ry0 = ring[:, 0].min(), ring[:, 1].min()
+						rx1, ry1 = ring[:, 0].max(), ring[:, 1].max()
+						if rx1 < qx0 or rx0 > qx1 or ry1 < qy0 or ry0 > qy1:
+							continue
+						if not (rx0 >= qx0 and rx1 <= qx1 and ry0 >= qy0 and ry1 <= qy1):
+							ring = _sh_clip_rect(ring, qx0, qy0, qx1, qy1)
+							if ring is None or len(ring) < 4:
+								continue
+					area2 = float(np.dot(ring[:-1, 0], ring[1:, 1]) - np.dot(ring[1:, 0], ring[:-1, 1]))
+					if area2 == 0.0:
+						continue
+					if area2 < 0.0:
+						cw_rings.append((abs(area2), ring))
+					else:
+						ccw_rings.append(ring)
+
+				if not cw_rings:
+					continue
+
+				if len(cw_rings) == 1:
+					rings_list = [cw_rings[0][1]] + ccw_rings
+					chunks = [struct.pack("<BII", 1, 3, len(rings_list))]
+					for r in rings_list:
+						r_c = np.ascontiguousarray(r, dtype="<f8")
+						chunks.append(struct.pack("<I", len(r_c)))
+						chunks.append(r_c.tobytes())
+					g = QgsGeometry()
+					g.fromWkb(b"".join(chunks))
+					geoms.append(g)
+				else:
+					cw_rings.sort(key=lambda x: x[0])
+					shell_bboxes = [(r[:, 0].min(), r[:, 1].min(), r[:, 0].max(), r[:, 1].max()) for _, r in cw_rings]
+					holes_for = [[] for _ in range(len(cw_rings))]
+					for h in ccw_rings:
+						in_m = (h[:, 0] > qx0) & (h[:, 0] < qx1) & (h[:, 1] > qy0) & (h[:, 1] < qy1)
+						if np.any(in_m):
+							i0 = int(np.flatnonzero(in_m)[0])
+							hx, hy = float(h[i0, 0]), float(h[i0, 1])
+						else:
+							hx, hy = float(h[0, 0]), float(h[0, 1])
+						assigned = False
+						for s_i, (_, sr) in enumerate(cw_rings):
+							bx0, by0, bx1, by1 = shell_bboxes[s_i]
+							if bx0 <= hx <= bx1 and by0 <= hy <= by1:
+								if _point_in_ring_np(hx, hy, sr):
+									holes_for[s_i].append(h)
+									assigned = True
+									break
+						if not assigned:
+							holes_for[-1].append(h)
+					poly_chunks = [struct.pack("<BII", 1, 6, len(cw_rings))]
+					for s_i, (_, sr) in enumerate(cw_rings):
+						rlist = [sr] + holes_for[s_i]
+						poly_chunks.append(struct.pack("<BII", 1, 3, len(rlist)))
+						for r in rlist:
+							r_c = np.ascontiguousarray(r, dtype="<f8")
+							poly_chunks.append(struct.pack("<I", len(r_c)))
+							poly_chunks.append(r_c.tobytes())
+					g = QgsGeometry()
+					g.fromWkb(b"".join(poly_chunks))
+					geoms.append(g)
+		return geoms
+
+	project = QgsProject.instance()
+	root = project.layerTreeRoot()
+	all_layers = list(project.mapLayers().values())
+	node_by_id = {}
+	for lyr in all_layers:
+		n = root.findLayer(lyr.id())
+		if n is not None:
+			node_by_id[lyr.id()] = n
+			n.setItemVisibilityChecked(Qt.Unchecked)
+
+	def _resolve_fast_shp(lyr):
+		if not _HAS_NUMPY or lyr is None or not lyr.isValid():
+			return None
+		raw = lyr.source().split("|")[0].strip()
+		if not raw:
+			return None
+		if not os.path.isabs(raw):
+			hp = project.homePath()
+			if hp:
+				raw = os.path.join(hp, raw)
+		raw = os.path.normpath(raw)
+		base, ext = os.path.splitext(raw)
+		if ext.lower() != ".shp":
+			return None
+		if os.path.exists(raw) and os.path.exists(base + ".shx") and os.path.exists(base + ".qix"):
+			return raw
+		return None
+
+	# Replace mega-polygon shapefile layers (water_lakes, land_polygons*) with fast per-tile clipped memory layers
+	_qix_cache = {}
+	_fast_node_for_layer_id = {}
+	_fast_groups_by_suffix = {}
+
+	def _setup_fast_layers(suffix_key, target_names):
+		groups_by_shp = {}
+		for lyr in all_layers:
+			if lyr.name() in target_names:
+				shp = _resolve_fast_shp(lyr)
+				orig_node = node_by_id.get(lyr.id())
+				if shp and orig_node is not None and orig_node.parent() is not None:
+					try:
+						mem_lyr = QgsVectorLayer("MultiPolygon?crs=" + lyr.crs().authid(), "_fast_" + lyr.name(), "memory")
+						mem_lyr.setRenderer(lyr.renderer().clone())
+						mem_lyr.setBlendMode(lyr.blendMode())
+						mem_lyr.setOpacity(lyr.opacity())
+						project.addMapLayer(mem_lyr, False)
+						parent = orig_node.parent()
+						idx = parent.children().index(orig_node)
+						mem_node = parent.insertLayer(idx, mem_lyr)
+						mem_node.setItemVisibilityChecked(Qt.Unchecked)
+						_fast_node_for_layer_id[lyr.id()] = mem_node
+						if shp not in groups_by_shp:
+							ct = None
+							if lyr.crs() != project.crs():
+								ct = QgsCoordinateTransform(project.crs(), lyr.crs(), project)
+							groups_by_shp[shp] = (lyr.crs().authid(), ct, [])
+						groups_by_shp[shp][2].append((mem_lyr, mem_node, orig_node))
+					except Exception:
+						pass
+		if groups_by_shp:
+			_fast_groups_by_suffix[suffix_key] = groups_by_shp
+
+	_setup_fast_layers("_water.png", ("water_lakes",))
+	if not use_bathymetry_addon:
+		_setup_fast_layers("_bathymetry.png", ("land_polygons", "land_polygons_inverted"))
+
+	# Build a single reusable layout/map/exporter instead of recreating 65x per tile
 	layout = QgsPrintLayout(project)
 	layout.initializeDefaults()
+	layout.pageCollection().page(0).setPageSize(QgsLayoutSize(scale, scale, QgsUnitTypes.LayoutPixels))
 
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
+	map_item = QgsLayoutItemMap(layout)
+	map_item.setRect(0, 0, scale, scale)
+	map_item.attemptMove(QgsLayoutPoint(0, 0, QgsUnitTypes.LayoutPixels))
+	map_item.attemptResize(QgsLayoutSize(scale, scale, QgsUnitTypes.LayoutPixels))
+	layout.addLayoutItem(map_item)
 
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
 	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_slope.png', settings)
-	assert ret==0
-
-	##################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("land_polygons"):
-			layers.append(layer)
-		elif layer.name().startswith("bathymetry_source"):
-			layers.append(layer)
-		elif layer.name().startswith("background_bathymetry"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create missing folders
-	folder = path + 'image_exports/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
-	folder = path + 'image_exports/' + tile + '/'
-	if not os.path.exists(folder):
-		os.makedirs(folder)
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_bathymetry.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "landuse" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("landuse"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_landuse.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "water" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("water"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_water.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	if rivers == "small":
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith("rivers_small"):
-				layers.append(layer)
-
-	if rivers == "medium":
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith("rivers_medium"):
-				layers.append(layer)
-
-	if rivers == "large":
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith("rivers_large"):
-				layers.append(layer)
-
-	if rivers == "majorMany":
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith("MajorRiversMany"):
-				layers.append(layer)
-
-	if rivers == "majorFew":
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith("MajorRiversFew"):
-				layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_river.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "water" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("wet_glacier"):
-			layers.append(layer)
-		elif layer.name().startswith("wet_swamp"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_wet.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "road" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("road"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_road.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith(TerrainSource):
-			layers.append(layer)
-		elif layer.name().startswith("backupterrain"):
-			layers.append(layer)
-			
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_terrain.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "climate" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("climate"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_climate.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	#save all layers starting with "ECO_NAME" into a list
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("wwf_terr_ecos"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_ecoregions.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("EvergreenDeciduousNeedleleafTrees"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_pine.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("mixedTrees"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_mixed.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("DeciduousBroadleafTrees"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_deciduous.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("EvergreenBroadleafTrees"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_jungle.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("Shrubs"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_shrubs.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("HerbaceousVegetation"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_herbs.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("halfeti_rose"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_wither_rose.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("Snow"):
-			layers.append(layer)
-		elif layer.name().startswith("vegetation_background"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_snow.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("groundcover"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_groundcover.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("cntry" + borderyear):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_border.png', settings)
-	assert ret==0
-	
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("stateBorder"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_stateborder.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("corals"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_corals.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("stream"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_stream.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("ocean_temp"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_ocean_temp.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("longitude"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_longitude.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("latitude"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_latitude.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("aerodrome"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_aerodrome.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
-
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("easter_egg"):
-			layers.append(layer)
-		
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
-
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
-
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_easter_eggs.png', settings)
-	assert ret==0
-
-	####################################################################################
-
-	ores = ['aluiminum', 'antimony', 'barite', 'chromium', 'clay', 'coal', 'cobalt', 'copper', 'diamond', 'gold', 'graphite', 'iron', 'lead', 'limestone', 'lithium', 'magnasium', 'manganese', 'molybdenum', 'netherite', 'nickel', 'niobium', 'phosphate', 'platinum', 'quartz', 'redstone', 'salt', 'silver', 'sulfur', 'tin', 'titanium', 'tungsten', 'uranium', 'zinc', 'zirconium']
-
-	for ore in ores:
-		
-		alllayers = []
-		for alllayer in QgsProject.instance().mapLayers().values():
-			alllayers.append(alllayer)
-
-		root = QgsProject.instance().layerTreeRoot()
-		for alllayer in alllayers:
-			node = root.findLayer(alllayer.id())
-			node.setItemVisibilityChecked(Qt.Unchecked)
-
-		layers = []
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith(ore + "_ores"):
-				layers.append(layer)
-		
-		for layer in layers:
-			node = root.findLayer(layer.id())
-			node.setItemVisibilityChecked(Qt.Checked)
-
-		project = QgsProject().instance()
-		layout = QgsPrintLayout(project)
-		layout.initializeDefaults()
-
-		#select all pages and change the first one to the right dimension
-		pages = layout.pageCollection()
-		pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-		#create a map inside the layout
-		map = QgsLayoutItemMap(layout)
-		map.setRect(0, 0, scale, scale)
-		map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-		map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-		map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-		layout.addLayoutItem(map)
-
-		#create exporter with settings
-		exporter = QgsLayoutExporter(layout)
-		settings = QgsLayoutExporter.ImageExportSettings()
-		settings.imageSize = (QSize(scale,scale))
-
-		#disable Antialiasing
-		context = QgsLayoutRenderContext(layout)
-		context.setFlag(context.FlagAntialiasing, False)
-		settings.flags = context.flags()
-
-		#create image
-		ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_' + ore + '.png', settings)
-		assert ret==0
-
-	####################################################################################
+	export_settings = QgsLayoutExporter.ImageExportSettings()
+	export_settings.imageSize = QSize(scale, scale)
+	ctx = QgsLayoutRenderContext(layout)
+	ctx.setFlag(ctx.FlagAntialiasing, False)
+	export_settings.flags = ctx.flags()
+
+	# Pre-resolve layer nodes by prefix once
+	def _match_nodes(prefixes):
+		matched = []
+		for lyr in all_layers:
+			if not lyr.isValid():
+				continue
+			name = lyr.name()
+			for p in prefixes:
+				if name.startswith(p):
+					n = _fast_node_for_layer_id.get(lyr.id(), node_by_id.get(lyr.id()))
+					if n is not None:
+						matched.append(n)
+					break
+		return matched
+
+	river_prefix_map = {
+		"small": ("rivers_small",),
+		"medium": ("rivers_medium",),
+		"large": ("rivers_large",),
+		"majorMany": ("MajorRiversMany",),
+		"majorFew": ("MajorRiversFew",),
+	}
+	river_prefixes = river_prefix_map.get(rivers, ("MajorRiversFew",))
+
+	# Ordered list of (suffix, prefixes, enabled)
+	export_specs = [
+		("_slope.png", ("slope",), True),
+		("_bathymetry.png", ("land_polygons", "bathymetry_source", "background_bathymetry"), not use_bathymetry_addon),
+		("_landuse.png", ("landuse",), True),
+		("_water.png", (water_prefix,), True),
+		("_river.png", river_prefixes, True),
+		("_wet.png", ("wet_glacier", "wet_swamp"), True),
+		("_road.png", ("road",), use_roads),
+		("_terrain.png", (TerrainSource, "backupterrain"), True),
+		("_climate.png", ("climate",), True),
+		("_ecoregions.png", ("wwf_terr_ecos",), True),
+		("_pine.png", ("EvergreenDeciduousNeedleleafTrees", "vegetation_background"), True),
+		("_mixed.png", ("mixedTrees", "vegetation_background"), True),
+		("_deciduous.png", ("DeciduousBroadleafTrees", "vegetation_background"), True),
+		("_jungle.png", ("EvergreenBroadleafTrees", "vegetation_background"), True),
+		("_shrubs.png", ("Shrubs", "vegetation_background"), True),
+		("_herbs.png", ("HerbaceousVegetation", "vegetation_background"), True),
+		("_wither_rose.png", ("halfeti_rose",), True),
+		("_snow.png", ("Snow", "vegetation_background"), True),
+		("_groundcover.png", ("groundcover",), True),
+		("_border.png", ("cntry" + borderyear,), use_borders),
+		("_stateborder.png", ("stateBorder",), use_state_borders),
+		("_corals.png", ("corals",), True),
+		("_stream.png", ("stream",), use_streams),
+		("_ocean_temp.png", ("ocean_temp",), True),
+		("_longitude.png", ("longitude",), True),
+		("_latitude.png", ("latitude",), True),
+		("_aerodrome.png", ("aerodrome",), use_aerodrome),
+		("_easter_eggs.png", ("easter_egg",), True),
+	]
+
+	ores_list = ['aluiminum', 'antimony', 'barite', 'chromium', 'clay', 'coal', 'cobalt', 'copper', 'diamond', 'gold', 'graphite', 'iron', 'lead', 'limestone', 'lithium', 'magnasium', 'manganese', 'molybdenum', 'netherite', 'nickel', 'niobium', 'phosphate', 'platinum', 'quartz', 'redstone', 'salt', 'silver', 'sulfur', 'tin', 'titanium', 'tungsten', 'uranium', 'zinc', 'zirconium']
+	for ore in ores_list:
+		export_specs.append(("_" + ore + ".png", (ore + "_ores",), use_ores))
 
 	for customLayer in customLayers:
-		
-		alllayers = []
-		for alllayer in QgsProject.instance().mapLayers().values():
-			alllayers.append(alllayer)
+		export_specs.append(("_custom_" + customLayer + ".png", (customLayer,), True))
 
-		root = QgsProject.instance().layerTreeRoot()
-		for alllayer in alllayers:
-			node = root.findLayer(alllayer.id())
-			node.setItemVisibilityChecked(Qt.Unchecked)
+	export_specs.append((".png", ("heightmap_source", "heightmap_background"), True))
 
-		layers = []
-		for layer in QgsProject.instance().mapLayers().values():
-			if layer.name().startswith(customLayer):
-				layers.append(layer)
-		
-		for layer in layers:
-			node = root.findLayer(layer.id())
-			node.setItemVisibilityChecked(Qt.Checked)
+	resolved_specs = [(suffix, _match_nodes(prefixes), enabled) for (suffix, prefixes, enabled) in export_specs]
 
-		project = QgsProject().instance()
-		layout = QgsPrintLayout(project)
-		layout.initializeDefaults()
+	# Single cached blank white PNG for instant copy on disabled layers
+	exports_root = path + 'image_exports/'
+	if not os.path.exists(exports_root):
+		os.makedirs(exports_root)
+	blank_png = exports_root + '_blank_' + str(scale) + '.png'
+	if not os.path.exists(blank_png):
+		img = QImage(scale, scale, QImage.Format_RGB32)
+		img.fill(QColor(255, 255, 255))
+		img.save(blank_png, "PNG")
 
-		#select all pages and change the first one to the right dimension
-		pages = layout.pageCollection()
-		pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
+	def _populate_fast_groups(groups_by_shp, xMin, yMin, xMax, yMax):
+		bleed = 20.0 * (xMax - xMin) / float(scale)
+		fallback_nodes = []
+		for shp, (authid, ct, targets) in groups_by_shp.items():
+			try:
+				if ct is not None and authid == "EPSG:3857":
+					cy0 = max(-85.0511, yMin - bleed)
+					cy1 = min(85.0511, yMax + bleed)
+					cx0 = max(-179.9999, xMin - bleed)
+					cx1 = min(179.9999, xMax + bleed)
+					if cx0 >= cx1 or cy0 >= cy1:
+						geoms = []
+					else:
+						r_tr = ct.transformBoundingBox(QgsRectangle(cx0, cy0, cx1, cy1))
+						qx0 = -20050000.0 if (xMin - bleed) <= -179.9999 else r_tr.xMinimum()
+						qx1 = 20050000.0 if (xMax + bleed) >= 179.9999 else r_tr.xMaximum()
+						geoms = _build_clipped_wkb_geoms(shp, qx0, r_tr.yMinimum(), qx1, r_tr.yMaximum(), _qix_cache)
+				elif ct is not None:
+					r_tr = ct.transformBoundingBox(QgsRectangle(xMin - bleed, yMin - bleed, xMax + bleed, yMax + bleed))
+					geoms = _build_clipped_wkb_geoms(shp, r_tr.xMinimum(), r_tr.yMinimum(), r_tr.xMaximum(), r_tr.yMaximum(), _qix_cache)
+				else:
+					geoms = _build_clipped_wkb_geoms(shp, xMin - bleed, yMin - bleed, xMax + bleed, yMax + bleed, _qix_cache)
 
-		#create a map inside the layout
-		map = QgsLayoutItemMap(layout)
-		map.setRect(0, 0, scale, scale)
-		map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-		map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-		map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-		layout.addLayoutItem(map)
+				for mem_lyr, _, _ in targets:
+					prov = mem_lyr.dataProvider()
+					prov.truncate()
+					if geoms:
+						feats = []
+						for g in geoms:
+							ft = QgsFeature()
+							ft.setGeometry(g)
+							feats.append(ft)
+						prov.addFeatures(feats)
+					mem_lyr.updateExtents()
+			except Exception:
+				for _, mem_node, orig_node in targets:
+					mem_node.setItemVisibilityChecked(Qt.Unchecked)
+					orig_node.setItemVisibilityChecked(Qt.Checked)
+					fallback_nodes.append((mem_node, orig_node))
+		return fallback_nodes
 
-		#create exporter with settings
-		exporter = QgsLayoutExporter(layout)
-		settings = QgsLayoutExporter.ImageExportSettings()
-		settings.imageSize = (QSize(scale,scale))
+	def _cleanup_fast_groups(groups_by_shp, fallback_nodes):
+		for _, orig_node in fallback_nodes:
+			orig_node.setItemVisibilityChecked(Qt.Unchecked)
+		for _, (_, _, targets) in groups_by_shp.items():
+			for mem_lyr, _, _ in targets:
+				mem_lyr.dataProvider().truncate()
 
-		#disable Antialiasing
-		context = QgsLayoutRenderContext(layout)
-		context.setFlag(context.FlagAntialiasing, False)
-		settings.flags = context.flags()
+	active_nodes = []
+	for cur_tile in target_tiles:
+		latDir = cur_tile[0:1]
+		latNumber = float(cur_tile[1:3])
+		longDir = cur_tile[3:4]
+		longNumber = float(cur_tile[4:7])
 
-		#create image
-		ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '_custom_' + customLayer + '.png', settings)
-		assert ret==0
+		if latDir == "N":
+			yMax = latNumber + 1
+		elif latDir == "S":
+			yMax = (latNumber - 1) * -1
+		else:
+			yMax = 0
+		yMin = yMax - (1 * TilesPerMap)
 
-	####################################################################################
+		if longDir == "E":
+			xMin = longNumber
+		elif longDir == "W":
+			xMin = longNumber * -1
+		else:
+			xMin = 0
+		xMax = xMin + (1 * TilesPerMap)
 
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
+		tile_folder = exports_root + cur_tile + '/'
+		if not os.path.exists(tile_folder):
+			os.makedirs(tile_folder)
 
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
+		map_item.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
 
-	layers = []
-	for layer in QgsProject.instance().mapLayers().values():
-		if layer.name().startswith("heightmap_source"):
-			layers.append(layer)
-		elif layer.name().startswith("heightmap_background"):
-			layers.append(layer)
+		for suffix, nodes, enabled in resolved_specs:
+			out_file = tile_folder + cur_tile + suffix
+			if not enabled:
+				# Skip bathymetry completely when addon will overwrite it; otherwise emit instant blank PNG
+				if suffix != "_bathymetry.png" and not os.path.exists(out_file):
+					shutil.copyfile(blank_png, out_file)
+				continue
 
-	for layer in layers:
-		node = root.findLayer(layer.id())
-		node.setItemVisibilityChecked(Qt.Checked)
+			for prev in active_nodes:
+				prev.setItemVisibilityChecked(Qt.Unchecked)
+			for n in nodes:
+				n.setItemVisibilityChecked(Qt.Checked)
+			active_nodes = nodes
 
-	project = QgsProject().instance()
-	layout = QgsPrintLayout(project)
-	layout.initializeDefaults()
+			fg = _fast_groups_by_suffix.get(suffix)
+			fb = _populate_fast_groups(fg, xMin, yMin, xMax, yMax) if fg else []
+			ret = exporter.exportToImage(out_file, export_settings)
+			if fg:
+				_cleanup_fast_groups(fg, fb)
+			assert ret == 0
 
-	#select all pages and change the first one to the right dimension
-	pages = layout.pageCollection()
-	pages.page(0).setPageSize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-
-	#create a map inside the layout
-	map = QgsLayoutItemMap(layout)
-	map.setRect(0, 0, scale, scale)
-	map.setExtent(QgsRectangle(xMin, yMin, xMax, yMax))
-	map.attemptMove(QgsLayoutPoint(0,0,QgsUnitTypes.LayoutPixels))
-	map.attemptResize(QgsLayoutSize(scale,scale,QgsUnitTypes.LayoutPixels))
-	layout.addLayoutItem(map)
-
-	#create exporter with settings
-	exporter = QgsLayoutExporter(layout)
-	settings = QgsLayoutExporter.ImageExportSettings()
-	settings.imageSize = (QSize(scale,scale))
-
-	#disable Antialiasing
-	context = QgsLayoutRenderContext(layout)
-	context.setFlag(context.FlagAntialiasing, False)
-	settings.flags = context.flags()
-
-	#create image
-	ret = exporter.exportToImage(path + 'image_exports/' + tile + '/' + tile + '.png', settings)
-	assert ret==0
-
-	##################################################################################
-
-	#at last, disable all layers
-	alllayers = []
-	for alllayer in QgsProject.instance().mapLayers().values():
-		alllayers.append(alllayer)
-
-	root = QgsProject.instance().layerTreeRoot()
-	for alllayer in alllayers:
-		node = root.findLayer(alllayer.id())
-		node.setItemVisibilityChecked(Qt.Unchecked)
+	for prev in active_nodes:
+		prev.setItemVisibilityChecked(Qt.Unchecked)

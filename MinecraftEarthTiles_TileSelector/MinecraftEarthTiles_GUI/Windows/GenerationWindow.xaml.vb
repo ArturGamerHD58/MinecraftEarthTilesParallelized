@@ -302,8 +302,21 @@ Public Class GenerationWindow
             MyGenerationWorker.WriteLog(ex.Message)
             MsgBox(ex.Message)
         End Try
-        For Each SingleProcess In MyGenerationWorker.processList
-            SingleProcess.Kill()
+        For Each SingleProcess In MyGenerationWorker.processList.ToList()
+            Try
+                If SingleProcess IsNot Nothing AndAlso Not SingleProcess.HasExited Then
+                    Dim tk As New ProcessStartInfo("taskkill.exe", $"/T /F /PID {SingleProcess.Id}") With {
+                        .CreateNoWindow = True,
+                        .WindowStyle = ProcessWindowStyle.Hidden,
+                        .UseShellExecute = False
+                    }
+                    Using p = Process.Start(tk)
+                        p.WaitForExit(5000)
+                    End Using
+                End If
+            Catch ex As Exception
+                MyGenerationWorker.WriteLog(ex.Message)
+            End Try
         Next
         Try
             If Not MyGenerationWorker.neuerthread Is Nothing Then
@@ -316,7 +329,7 @@ Public Class GenerationWindow
 
         If ClassWorker.GetTilesSettings.processKilling Then
             For Each singleProcess In Process.GetProcesses()
-                If singleProcess.ProcessName = "wget" Or singleProcess.ProcessName = "osmfilter" Or singleProcess.ProcessName = "osmconvert" Or singleProcess.ProcessName = "qgis-bin" Or singleProcess.ProcessName = "magick" Or singleProcess.ProcessName = "wpscript" Then
+                If singleProcess.ProcessName = "wget" Or singleProcess.ProcessName = "osmfilter" Or singleProcess.ProcessName = "osmconvert" Or singleProcess.ProcessName = "osmium" Or singleProcess.ProcessName = "ogr2ogr" Or singleProcess.ProcessName = "gdal_translate" Or singleProcess.ProcessName = "qgis-bin" Or singleProcess.ProcessName = "qgis-ltr-bin" Or singleProcess.ProcessName = "magick" Or singleProcess.ProcessName = "wpscript" Then
                     Try
                         MyGenerationWorker.WriteLog($"{singleProcess.ProcessName}.exe killed")
                         singleProcess.Kill()
@@ -359,7 +372,7 @@ Public Class GenerationWindow
 
                 If ClassWorker.GetTilesSettings.processKilling Then
                     For Each singleProcess In Process.GetProcesses()
-                        If singleProcess.ProcessName = "wget" Or singleProcess.ProcessName = "osmfilter" Or singleProcess.ProcessName = "osmconvert" Or singleProcess.ProcessName = "qgis-bin" Or singleProcess.ProcessName = "magick" Or singleProcess.ProcessName = "wpscript" Then
+                        If singleProcess.ProcessName = "wget" Or singleProcess.ProcessName = "osmfilter" Or singleProcess.ProcessName = "osmconvert" Or singleProcess.ProcessName = "osmium" Or singleProcess.ProcessName = "ogr2ogr" Or singleProcess.ProcessName = "gdal_translate" Or singleProcess.ProcessName = "qgis-bin" Or singleProcess.ProcessName = "qgis-ltr-bin" Or singleProcess.ProcessName = "magick" Or singleProcess.ProcessName = "wpscript" Then
                             Try
                                 MyGenerationWorker.WriteLog($"{singleProcess.ProcessName}.exe killed")
                                 singleProcess.Kill()

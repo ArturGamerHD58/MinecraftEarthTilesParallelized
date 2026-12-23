@@ -10,6 +10,7 @@
     Public PathToQGISProjectHeightmapAddon As String
     Public PathToMagick As String
     Public PathToMinutor As String
+    Public PathToOsmium As String
     Public PathToExport As String
     Public Theme As String
     Public Proxy As String
@@ -20,8 +21,10 @@
     Public keepImageFiles As Boolean
     Public reUseImageFiles As Boolean
     Public keepWorldPainterFiles As Boolean
+    Public keepQgisWorkers As Boolean
     Public minutor As Boolean
     Public NumberOfCores As String
+    Public MaxParallelQGIS As String
     Public ParallelWorldPainterGenerations As Boolean
     Public cmdVisibility As Boolean
     Public cmdPause As Boolean
@@ -44,6 +47,7 @@
         PathToQGIS = ""
         PathToMagick = ""
         PathToMinutor = ""
+        PathToOsmium = ""
         PathToExport = ""
         Theme = "Light"
         Proxy = ""
@@ -54,9 +58,11 @@
         keepImageFiles = True
         reUseImageFiles = False
         keepWorldPainterFiles = True
+        keepQgisWorkers = False
         minutor = True
         NumberOfCores = "2"
-        ParallelWorldPainterGenerations = True
+        MaxParallelQGIS = "2"
+        ParallelWorldPainterGenerations = False
         cmdVisibility = False
         cmdPause = False
         continueGeneration = False

@@ -112,80 +112,146 @@ Public Class SelectionWindow
     End Sub
 
     Dim lastChecked As String = ""
+    Private SelectedTiles As New HashSet(Of String)(StringComparer.Ordinal)
+    Private tileStep As Integer = 1
+    Private lastHoveredTile As String = ""
+
+    Private Shared Function FormatTileName(yDeg As Integer, xDeg As Integer) As String
+        Dim xDir As String = If(xDeg < 0, "W", "E")
+        Dim yDir As String = If(yDeg < 1, "N", "S")
+        Dim xNum As Integer = Math.Abs(xDeg)
+        Dim yNum As Integer = Math.Abs(yDeg)
+        Return $"{yDir}{yNum:00}{xDir}{xNum:000}"
+    End Function
+
+    Private Function PointToTileName(pos As Point) As String
+        Dim cellPx As Double = 4.0 * tileStep
+        Dim maxCols As Integer = 360 \ tileStep
+        Dim maxRows As Integer = 180 \ tileStep
+        Dim col As Integer = Math.Max(0, Math.Min(maxCols - 1, CInt(Math.Floor(pos.X / cellPx))))
+        Dim row As Integer = Math.Max(0, Math.Min(maxRows - 1, CInt(Math.Floor(pos.Y / cellPx))))
+        Dim xDeg As Integer = -180 + col * tileStep
+        Dim yDeg As Integer = -89 + row * tileStep
+        Return FormatTileName(yDeg, xDeg)
+    End Function
+
+    Private Sub RedrawTileOverlay()
+        Dim cellPx As Double = 4.0 * tileStep
+        Dim dg As New DrawingGroup()
+        Using dc As DrawingContext = dg.Open()
+            ' Transparent hit-test surface covering the full 1440x720 map
+            dc.DrawRectangle(Brushes.Transparent, Nothing, New Rect(0, 0, 1440, 720))
+
+            ' Draw selected tile fills
+            Dim fillBrush As New SolidColorBrush(Color.FromArgb(135, 255, 193, 7))
+            fillBrush.Freeze()
+            Dim selBorderPen As New Pen(New SolidColorBrush(Color.FromArgb(220, 255, 224, 130)), If(tileStep <= 2, 0.5, 1.0))
+            selBorderPen.Freeze()
+
+            For Each tileName In SelectedTiles
+                If String.IsNullOrEmpty(tileName) OrElse tileName.Contains("x") OrElse tileName.Length < 7 Then Continue For
+                Dim yDir = tileName.Substring(0, 1)
+                Dim yNum As Integer = 0
+                Dim xDir = tileName.Substring(3, 1)
+                Dim xNum As Integer = 0
+                If Not Int32.TryParse(tileName.Substring(1, 2), yNum) OrElse Not Int32.TryParse(tileName.Substring(4, 3), xNum) Then Continue For
+                Dim yDeg As Integer = If(yDir = "N", -yNum, yNum)
+                Dim xDeg As Integer = If(xDir = "W", -xNum, xNum)
+                Dim left As Double = (xDeg * 4.0) + 720.0
+                Dim top As Double = (yDeg * 4.0) + 356.0
+                dc.DrawRectangle(fillBrush, selBorderPen, New Rect(left, top, cellPx, cellPx))
+            Next
+
+            ' Draw grid lines (O(cols + rows) instead of O(cols * rows) UI controls)
+            Dim gridAlpha As Byte = If(tileStep <= 2, CByte(75), CByte(115))
+            Dim gridPen As New Pen(New SolidColorBrush(Color.FromArgb(gridAlpha, 255, 255, 255)), 1.0)
+            gridPen.Freeze()
+            For x As Double = 0 To 1440 Step cellPx
+                dc.DrawLine(gridPen, New Point(x, 0), New Point(x, 720))
+            Next
+            For y As Double = 0 To 720 Step cellPx
+                dc.DrawLine(gridPen, New Point(0, y), New Point(1440, y))
+            Next
+        End Using
+        dg.Freeze()
+        img_TileOverlay.Source = New DrawingImage(dg)
+    End Sub
+
+    Private Sub SyncSpawnTileComboBox()
+        Dim currentSpawnTile As String = cbb_Spawn_Tile.Text
+        cbb_Spawn_Tile.Items.Clear()
+        Dim sortedTiles = SelectedTiles.Where(Function(t) Not t.Contains("x")).OrderBy(Function(t) t).ToList()
+        For Each Tile In sortedTiles
+            cbb_Spawn_Tile.Items.Add(Tile)
+            If Tile = currentSpawnTile Then
+                cbb_Spawn_Tile.Text = Tile
+            End If
+        Next
+        If sortedTiles.Count = 1 Then
+            cbb_Spawn_Tile.Text = sortedTiles(0)
+        End If
+    End Sub
+
+    Private Sub TileOverlay_MouseMove(sender As Object, e As MouseEventArgs)
+        Dim pos As Point = e.GetPosition(img_TileOverlay)
+        Dim hovered As String = PointToTileName(pos)
+        If hovered <> lastHoveredTile Then
+            lastHoveredTile = hovered
+            img_TileOverlay.ToolTip = hovered
+        End If
+    End Sub
+
+    Private Sub TileOverlay_MouseLeftButtonDown(sender As Object, e As MouseButtonEventArgs)
+        Dim pos As Point = e.GetPosition(img_TileOverlay)
+        Dim clickedTile As String = PointToTileName(pos)
+
+        If My.Computer.Keyboard.ShiftKeyDown AndAlso Not String.IsNullOrEmpty(lastChecked) Then
+            Dim y1Dir = lastChecked.Substring(0, 1)
+            Dim y1Num As Integer = 0
+            Int32.TryParse(lastChecked.Substring(1, 2), y1Num)
+            Dim x1Dir = lastChecked.Substring(3, 1)
+            Dim x1Num As Integer = 0
+            Int32.TryParse(lastChecked.Substring(4, 3), x1Num)
+            Dim y1Deg As Integer = If(y1Dir = "N", -y1Num, y1Num)
+            Dim x1Deg As Integer = If(x1Dir = "W", -x1Num, x1Num)
+
+            Dim y2Dir = clickedTile.Substring(0, 1)
+            Dim y2Num As Integer = 0
+            Int32.TryParse(clickedTile.Substring(1, 2), y2Num)
+            Dim x2Dir = clickedTile.Substring(3, 1)
+            Dim x2Num As Integer = 0
+            Int32.TryParse(clickedTile.Substring(4, 3), x2Num)
+            Dim y2Deg As Integer = If(y2Dir = "N", -y2Num, y2Num)
+            Dim x2Deg As Integer = If(x2Dir = "W", -x2Num, x2Num)
+
+            Dim minY As Integer = Math.Min(y1Deg, y2Deg)
+            Dim maxY As Integer = Math.Max(y1Deg, y2Deg)
+            Dim minX As Integer = Math.Min(x1Deg, x2Deg)
+            Dim maxX As Integer = Math.Max(x1Deg, x2Deg)
+
+            For yDeg As Integer = minY To maxY Step tileStep
+                For xDeg As Integer = minX To maxX Step tileStep
+                    SelectedTiles.Add(FormatTileName(yDeg, xDeg))
+                Next
+            Next
+        Else
+            If SelectedTiles.Contains(clickedTile) Then
+                SelectedTiles.Remove(clickedTile)
+            Else
+                SelectedTiles.Add(clickedTile)
+            End If
+            lastChecked = clickedTile
+        End If
+
+        RedrawTileOverlay()
+        SyncSpawnTileComboBox()
+        CalculateTiles()
+    End Sub
 
     Private Sub Window_Loaded(sender As Object, e As RoutedEventArgs)
-        For longitude As Integer = -89 To 90 Step CType(ClassWorker.GetWorldSettings.TilesPerMap, Int32)
-            For latitude As Integer = -180 To 179 Step CType(ClassWorker.GetWorldSettings.TilesPerMap, Int32)
-                Dim chb As New CheckBox With {
-                    .IsChecked = False,
-                    .Height = (4 * CType(ClassWorker.GetWorldSettings.TilesPerMap, Int32)),
-                    .Width = (4 * CType(ClassWorker.GetWorldSettings.TilesPerMap, Int32)),
-                    .Style = CType(TryFindResource("EarthTilesCheckboxStyle"), Style),
-                    .HorizontalAlignment = HorizontalAlignment.Left,
-                    .VerticalAlignment = VerticalAlignment.Top
-                }
-
-                'Für nicht durch 90 Teilbare TilesPerMap
-                'If (longitude = -89 Or longitude = 90) And CType(StartupWindow.MyWorldSettings.TilesPerMap, Int16) = 4 Then
-                'chb.Height = 2 * CType(StartupWindow.MyWorldSettings.TilesPerMap, Int32)
-                'End If
-                'If (latitude = -180 Or latitude = 179) And CType(StartupWindow.MyWorldSettings.TilesPerMap, Int16) = 4 Then
-                'chb.Width = 2 * CType(StartupWindow.MyWorldSettings.TilesPerMap, Int32)
-                'End If
-
-                AddHandler chb.Click, AddressOf Chb_CheckedChanged
-                Dim TilesMargin As Thickness
-                TilesMargin.Left = (latitude * 4) + 720
-                TilesMargin.Top = (longitude * 4) + 356
-                chb.Margin = TilesMargin
-
-                Dim latitudeDirection As String = ""
-                If (latitude < 0) Then
-                    latitudeDirection = "W"
-                Else
-                    latitudeDirection = "E"
-                End If
-
-                Dim longitudeDirection As String = ""
-                If (longitude < 1) Then
-                    longitudeDirection = "N"
-                Else
-                    longitudeDirection = "S"
-                End If
-
-                Dim latitudeTemp As Integer = latitude
-                If (latitudeTemp < 0) Then
-                    latitudeTemp *= -1
-                End If
-
-                Dim longitudeTemp As Integer = longitude
-                If (longitudeTemp < 0) Then
-                    longitudeTemp *= -1
-                End If
-
-                Dim latitudeNumber As String = ""
-                If (latitudeTemp < 10) Then
-                    latitudeNumber = "00" & latitudeTemp.ToString
-                ElseIf (latitudeTemp < 100) Then
-                    latitudeNumber = "0" & latitudeTemp.ToString
-                Else
-                    latitudeNumber = latitudeTemp.ToString
-                End If
-
-                Dim longitudeNumber As String = ""
-                If (longitudeTemp < 10) Then
-                    longitudeNumber = "0" & longitudeTemp.ToString
-                Else
-                    longitudeNumber = longitudeTemp.ToString
-                End If
-
-                chb.Name = longitudeDirection & longitudeNumber & latitudeDirection & latitudeNumber
-                chb.ToolTip = longitudeDirection & longitudeNumber & latitudeDirection & latitudeNumber
-
-                Tiles.Children.Add(chb)
-
-            Next
-        Next
+        If Not Int32.TryParse(ClassWorker.GetWorldSettings.TilesPerMap, tileStep) OrElse tileStep < 1 Then
+            tileStep = 1
+        End If
         ApplyTheme()
         Selection_To_GUI(ClassWorker.GetSelection)
         CalculateTiles()
@@ -302,21 +368,16 @@ Public Class SelectionWindow
 #Region "GUI"
 
     Public Sub Selection_To_GUI(MySelection As MinecraftEarthTiles_Core.Selection)
+        SelectedTiles.Clear()
         cbb_Spawn_Tile.Items.Clear()
         If Not MySelection.TilesList Is Nothing Then
             For Each Tile In MySelection.TilesList
-                If Not Tile.Contains("x") Then
+                If Not String.IsNullOrEmpty(Tile) AndAlso Not Tile.Contains("x") Then
+                    SelectedTiles.Add(Tile)
                     cbb_Spawn_Tile.Items.Add(Tile)
                     If Tile = MySelection.SpawnTile Then
                         cbb_Spawn_Tile.Text = MySelection.SpawnTile
                     End If
-                End If
-            Next
-            For Each Checkbox In Me.Tiles.Children.OfType(Of CheckBox)
-                If MySelection.TilesList.Contains(Checkbox.Name) Then
-                    Checkbox.IsChecked = True
-                Else
-                    Checkbox.IsChecked = False
                 End If
             Next
         End If
@@ -324,15 +385,14 @@ Public Class SelectionWindow
             cbb_Void_Barrier.SelectedValue = MySelection.VoidBarrier
             cbb_Void_Barrier.Text = MySelection.VoidBarrier
         End If
+        RedrawTileOverlay()
         Calculate_Void_Tiles(Nothing, Nothing)
+        CalculateTiles()
     End Sub
 
     Private Function GUI_To_Selection() As MinecraftEarthTiles_Core.Selection
         Dim LocalSelection As New MinecraftEarthTiles_Core.Selection
-        Dim TilesList = (
-            From T In Me.Tiles.Children.OfType(Of CheckBox)()
-            Where T.IsChecked Select T.Name
-        ).ToList
+        Dim TilesList = SelectedTiles.Where(Function(t) Not t.Contains("x")).ToList()
         TilesList.Sort()
         LocalSelection.TilesList.Clear()
         LocalSelection.TilesList.AddRange(TilesList)
@@ -544,10 +604,7 @@ Public Class SelectionWindow
     End Sub
 
     Public Sub CalculateTiles()
-        Dim TilesList = (
-            From T In Me.Tiles.Children.OfType(Of CheckBox)()
-            Where T.IsChecked Select T.Name
-        ).ToList
+        Dim TilesList = SelectedTiles.Where(Function(t) Not t.Contains("x")).ToList()
         Dim xMin As Integer = 0
         Dim yMin As Integer = 0
         Dim xMax As Integer = 0

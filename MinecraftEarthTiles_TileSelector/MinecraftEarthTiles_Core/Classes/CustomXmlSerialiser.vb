@@ -121,7 +121,7 @@ Public Class CustomXmlSerialiser
             MyWorldSettings.rivers = "Major"
         End If
 
-        If Not MyWorldSettings.waterBodies = "All" And Not MyWorldSettings.rivers = "Major" Then
+        If Not MyWorldSettings.waterBodies = "All" And Not MyWorldSettings.waterBodies = "Major" Then
             MyWorldSettings.waterBodies = "Major"
         End If
 
