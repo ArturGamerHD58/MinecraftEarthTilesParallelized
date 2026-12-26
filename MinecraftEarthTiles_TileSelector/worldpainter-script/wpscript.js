@@ -51,6 +51,7 @@ if ( true ) {
 	var mod_Create = arguments[39];
 	var keepWorldPainterFiles = (arguments.length > 40) ? arguments[40] : "True";
 	var batchManifestPath = (arguments.length > 41) ? arguments[41] : "";
+	var bathymetryScaleMultiplier = (arguments.length > 42 && !isNaN(parseFloat(arguments[42])) && parseFloat(arguments[42]) > 0) ? parseFloat(arguments[42]) : 1.0;
 }
 
 // Shared immutable template caches (reused across tiles in persistent batch mode)
@@ -625,24 +626,16 @@ if ( true ) {
 		var world2 = _loadWorldCached(path+'wpscript/1-17.world');
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-18" && tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 ) ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-18-ex.world') //ex has -64/2032 block limit (only usefull for 1 DPT)
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT)
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-19" || settingsMapVersion === "1-20" && tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 ) ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-19-ex.world') //ex has -64/2032 block limit (only usefull for 1 DPT)
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-19-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT)
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-18" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-18.world') //standard -64/320 block limit
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-18.world'); //standard -64/320 block limit
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-19.world') //standard -64/320 block limit
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-19.world'); //standard -64/320 block limit
 		var platformMapFormat = world2.getPlatform();
 	} else {
 		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
@@ -813,15 +806,11 @@ if ( true ) {
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( ( verticalScale === 30 || verticalScale === 25 || verticalScale === 20 || verticalScale === 15 || verticalScale === 10 || verticalScale === 5 ) && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) && tilesPerMap === 1) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-18-ex.world') //ex has -64/2032 block limit (only usefull for 1 DPT and vertical scale larger 1:35)
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT and vertical scale larger 1:35)
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-18.world') //standard -64/320 block limit
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-18.world'); //standard -64/320 block limit
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else {
@@ -853,6 +842,7 @@ if ( true ) {
 	} else if ( verticalScale === 5 ) {
 		bathymetryScale = 1.0;
 	}
+	bathymetryScale = bathymetryScale * bathymetryScaleMultiplier;
 
 	//set water level to 1 (or lower build limit) on land, so it is possible to have land below Y=62
 	Myimage = javax.imageio.ImageIO.read(new java.io.File(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png'));
@@ -871,15 +861,11 @@ if ( true ) {
 				var height = raster.getSample(x, y, 0);
 				var diff = Math.ceil(( 255 - height ) *  bathymetryScale);
 				var newHeight = 255 - diff;
-				if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-					dimension.setHeightAt(x + shiftLongitute, y + shiftLatitude, newHeight - 193);
-				} else {
-					if ( newHeight - 193 <= settingsLowerBuildLimit + 1 ) {
-						dimension.setHeightAt(x + shiftLongitute, y + shiftLatitude, settingsLowerBuildLimit + 1);
-					} else {
-						dimension.setHeightAt(x + shiftLongitute, y + shiftLatitude, newHeight - 193);
-					}
+				var oceanFloorY = newHeight - 193;
+				if ( oceanFloorY <= settingsLowerBuildLimit + 1 ) {
+					oceanFloorY = settingsLowerBuildLimit + 1;
 				}
+				dimension.setHeightAt(x + shiftLongitute, y + shiftLatitude, oceanFloorY);
 			}
 		}
 	}

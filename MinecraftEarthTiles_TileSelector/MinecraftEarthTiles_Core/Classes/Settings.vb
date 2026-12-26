@@ -15,6 +15,7 @@ Public Class Settings
     Public geofabrik As Boolean
     Public offlineHeightmap As Boolean
     Public bathymetry As Boolean
+    Public bathymetryScaleMultiplier As String
     Public TerrainSource As String
     Public biomeSource As String
     Public highways As Boolean
@@ -156,6 +157,7 @@ Public Class Settings
         geofabrik = True
         offlineHeightmap = False
         bathymetry = True
+        bathymetryScaleMultiplier = "1.0"
         TerrainSource = "Argcis"
         biomeSource = "Terrestrial Ecoregions (WWF)"
         highways = True

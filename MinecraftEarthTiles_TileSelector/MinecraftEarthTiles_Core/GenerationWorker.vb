@@ -22,6 +22,7 @@ Public Class GenerationWorker
     Private pendingSelection As Selection = Nothing
     Private qgisBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
     Private gdalBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
+    Private magickBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
     Private wpBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
     Public keepRunning As Boolean = True
     Public IsResuming As Boolean = False
@@ -574,6 +575,48 @@ Public Class GenerationWorker
         Return ""
     End Function
 
+    ' NOTE: WorldPainter (wpscript.exe) writes 'wpscript\exports\{folderName}\level.dat' BEFORE it finishes
+    ' writing the Anvil region file(s) 'wpscript\exports\{folderName}\region\r.X.Z.mca'. If generation is
+    ' stopped or crashes mid-export, 'level.dat' can exist while 'region\*.mca' is missing or empty.
+    ' Always use this helper (never check level.dat alone!) for Resume and post-export validation.
+    Private Function IsTileWorldPainterExportReady(folderName As String) As Boolean
+        Try
+            Dim exportDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "wpscript", "exports", folderName)
+            Dim levelDat As String = Path.Combine(exportDir, "level.dat")
+            If Not File.Exists(levelDat) OrElse (New FileInfo(levelDat)).Length = 0 Then Return False
+
+            Dim regionDir As String = Path.Combine(exportDir, "region")
+            If Not Directory.Exists(regionDir) Then Return False
+
+            Dim mcaFiles As String() = Directory.GetFiles(regionDir, "*.mca")
+            Dim blocksPerTile As Integer = 512
+            Int32.TryParse(ClassWorker.MyWorldSettings.BlocksPerTile, blocksPerTile)
+            Dim regionsPerSide As Integer = Math.Max(1, blocksPerTile \ 512)
+            Dim expectedMinMca As Integer = regionsPerSide * regionsPerSide
+            If mcaFiles.Length < expectedMinMca Then Return False
+
+            ' An Anvil .mca header alone is 8192 bytes (4 KB locations + 4 KB timestamps); any valid exported region is > 8192 bytes.
+            For Each mcaPath In mcaFiles
+                If (New FileInfo(mcaPath)).Length <= 8192 Then Return False
+            Next
+
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Private Sub CleanIncompleteWorldPainterExport(folderName As String)
+        Try
+            Dim exportDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "wpscript", "exports", folderName)
+            If Directory.Exists(exportDir) AndAlso Not IsTileWorldPainterExportReady(folderName) Then
+                Directory.Delete(exportDir, True)
+            End If
+        Catch ex As Exception
+            WriteLog($"Could not clean incomplete WorldPainter export '{folderName}': {ex.Message}")
+        End Try
+    End Sub
+
     Private Function AreTileGdalHeightmapsReady(tileName As String) As Boolean
         Try
             Dim hmDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "image_exports", tileName, "heightmap")
@@ -780,6 +823,7 @@ Public Class GenerationWorker
     End Sub
 
     Private Sub RunImageMagickBatchPass()
+        magickBatchCompletedTiles.Clear()
         If Not keepRunning Then Return
         If ClassWorker.MyTilesSettings.reUseImageFiles Then Return
 
@@ -788,9 +832,12 @@ Public Class GenerationWorker
             If t.TileName = "Convert pbf" OrElse t.TileName = "Combining" OrElse t.TileName = "Cleanup" OrElse t.TileName.Contains("x") Then
                 Continue For
             End If
-            If AreTileProcessedImagesReady(t.TileName) Then Continue For
+            If IsResuming AndAlso AreTileProcessedImagesReady(t.TileName) Then
+                magickBatchCompletedTiles(t.TileName) = True
+                Continue For
+            End If
             Dim qgisReady As Boolean = qgisBatchCompletedTiles.ContainsKey(t.TileName) OrElse (IsResuming AndAlso AreTileQgisImagesReady(t.TileName))
-            Dim gdalReady As Boolean = gdalBatchCompletedTiles.ContainsKey(t.TileName) OrElse AreTileGdalHeightmapsReady(t.TileName)
+            Dim gdalReady As Boolean = gdalBatchCompletedTiles.ContainsKey(t.TileName) OrElse (IsResuming AndAlso AreTileGdalHeightmapsReady(t.TileName))
             If qgisReady AndAlso gdalReady Then
                 readyTiles.Add(t)
             End If
@@ -815,29 +862,45 @@ Public Class GenerationWorker
                 If keepRunning AndAlso keepRunningLocal Then
                     ImageMagickBatchExport(Tile.TileName)
                     ImageMagickGeneration(Tile, keepRunningLocal, p, psi)
+                    If keepRunning AndAlso keepRunningLocal AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
+                        magickBatchCompletedTiles(Tile.TileName) = True
+                    End If
                 End If
             End Sub)
     End Sub
 
-    Private Sub RunWorldPainterBatchExport()
+    Private Sub RunWorldPainterBatchExport(Optional isWorldPainterOnly As Boolean = False)
         wpBatchCompletedTiles.Clear()
         If Not keepRunning Then Return
 
         Dim scriptsDir As String = ClassWorker.MyTilesSettings.PathToScriptsFolder
+        Dim allowDiskImages As Boolean = isWorldPainterOnly OrElse ClassWorker.MyTilesSettings.reUseImageFiles OrElse IsResuming
         Dim targetTiles As New List(Of Generation)()
         For Each t In MyGeneration
             If t.TileName = "Convert pbf" OrElse t.TileName = "Combining" OrElse t.TileName = "Cleanup" OrElse t.TileName.Contains("x") Then
                 Continue For
             End If
             Dim folderName As String = If(ClassWorker.MySelection.SpawnTile = t.TileName, ClassWorker.MyWorldSettings.WorldName, t.TileName)
-            Dim levelDat As String = Path.Combine(scriptsDir, "wpscript", "exports", folderName, "level.dat")
-            If IsResuming AndAlso File.Exists(levelDat) Then
-                wpBatchCompletedTiles(t.TileName) = True
-                t.GenerationProgress = 90
-                Continue For
+            If IsResuming Then
+                If IsTileWorldPainterExportReady(folderName) Then
+                    wpBatchCompletedTiles(t.TileName) = True
+                    t.GenerationProgress = 90
+                    Continue For
+                Else
+                    CleanIncompleteWorldPainterExport(folderName)
+                End If
             End If
-            Dim reducedPng As String = Path.Combine(scriptsDir, "image_exports", t.TileName, $"{t.TileName}_terrain_reduced_colors.png")
-            If File.Exists(reducedPng) AndAlso (New FileInfo(reducedPng)).Length > 0 Then
+
+            Dim imagesReadyForWp As Boolean = False
+            If magickBatchCompletedTiles.ContainsKey(t.TileName) Then
+                imagesReadyForWp = True
+            ElseIf allowDiskImages Then
+                Dim reducedPng As String = Path.Combine(scriptsDir, "image_exports", t.TileName, $"{t.TileName}_terrain_reduced_colors.png")
+                Dim hmPng As String = Path.Combine(scriptsDir, "image_exports", t.TileName, "heightmap", $"{t.TileName}.png")
+                imagesReadyForWp = File.Exists(reducedPng) AndAlso (New FileInfo(reducedPng)).Length > 0 AndAlso File.Exists(hmPng) AndAlso (New FileInfo(hmPng)).Length > 0
+            End If
+
+            If imagesReadyForWp Then
                 targetTiles.Add(t)
             End If
         Next
@@ -925,10 +988,11 @@ Public Class GenerationWorker
                     Next
                 End Using
 
+                Dim bathyMult As String = If(String.IsNullOrWhiteSpace(ClassWorker.MyWorldSettings.bathymetryScaleMultiplier), "1.0", ClassWorker.MyWorldSettings.bathymetryScaleMultiplier.Trim().Replace(",", "."))
                 Dim batPath As String = Path.Combine(batchDir, "6-wpscript-batch.bat")
                 Using bw As New StreamWriter(batPath, False, System.Text.Encoding.ASCII)
                     WriteTilesVariablesToBatch(bw, chunk(0).TileName)
-                    bw.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{scriptsDir.Replace("\", "/")}/"" N 0 E 0 {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {mapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} placeholder {newBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles} ""{manifestPath.Replace("\", "/")}""")
+                    bw.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{scriptsDir.Replace("\", "/")}/"" N 0 E 0 {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {mapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} placeholder {newBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles} ""{manifestPath.Replace("\", "/")}"" {bathyMult}")
                 End Using
 
                 Dim logBatPath As String = Path.Combine(batchDir, "6-log-wpscript-batch.bat")
@@ -955,13 +1019,14 @@ Public Class GenerationWorker
 
                 For Each t In chunk
                     Dim folderName As String = If(ClassWorker.MySelection.SpawnTile = t.TileName, ClassWorker.MyWorldSettings.WorldName, t.TileName)
-                    Dim levelDat As String = Path.Combine(scriptsDir, "wpscript", "exports", folderName, "level.dat")
-                    If File.Exists(levelDat) Then
+                    If IsTileWorldPainterExportReady(folderName) Then
                         wpBatchCompletedTiles(t.TileName) = True
                         t.GenerationProgress = 90
                         t.Comment = "WorldPainter batch complete"
                         WriteLog("WorldPainter batch complete", t.TileName)
                         LatestMessage = t.TileName & ": " & t.Comment
+                    Else
+                        CleanIncompleteWorldPainterExport(folderName)
                     End If
                 Next
             End Sub)
@@ -2008,7 +2073,6 @@ Public Class GenerationWorker
         RunFullEarthQgisBatchExport()
         RunOfflineHqGdalBatchExport()
         RunImageMagickBatchPass()
-        RunWorldPainterBatchExport()
 
         Parallel.ForEach(MyGeneration.AsParallel().AsOrdered(),
             myOptions,
@@ -2080,7 +2144,7 @@ Public Class GenerationWorker
                                 Return
                             End If
 
-                            If IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
+                            If magickBatchCompletedTiles.ContainsKey(Tile.TileName) OrElse (IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName)) Then
                                 SyncLock stateSaveLock
                                     tilesReady += 1
                                 End SyncLock
@@ -2088,7 +2152,7 @@ Public Class GenerationWorker
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
-                                WriteLog("Resuming: processed images already complete", Tile.TileName)
+                                WriteLog(If(magickBatchCompletedTiles.ContainsKey(Tile.TileName), "Finished (batch pass)", "Resuming: processed images already complete"), Tile.TileName)
                                 LatestMessage = Tile.TileName & ": " & Tile.Comment
                                 Return
                             End If
@@ -2282,7 +2346,7 @@ Public Class GenerationWorker
             Next
         End If
 
-        RunWorldPainterBatchExport()
+        RunWorldPainterBatchExport(True)
 
         Parallel.ForEach(MyGeneration.AsParallel().AsOrdered(),
             myOptions,
@@ -2375,15 +2439,17 @@ Public Class GenerationWorker
                             If keepRunning And keepRunningLocal Then
                                 If wpBatchCompletedTiles.ContainsKey(Tile.TileName) Then
                                     Tile.GenerationProgress = 90
-                                ElseIf IsResuming AndAlso File.Exists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                ElseIf IsResuming AndAlso IsTileWorldPainterExportReady(Foldername) Then
                                     Tile.GenerationProgress = 90
                                     WriteLog("Resuming: reusing existing WorldPainter export", Tile.TileName)
                                 ElseIf AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
                                     Try
+                                        CleanIncompleteWorldPainterExport(Foldername)
                                         WpScriptBatchExport(Tile.TileName, False)
                                         WpScriptGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
 
-                                        If Not My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                        If Not IsTileWorldPainterExportReady(Foldername) Then
+                                            CleanIncompleteWorldPainterExport(Foldername)
                                             currentParallelProcessInfo.CreateNoWindow = False
                                             currentParallelProcessInfo.WindowStyle = ProcessWindowStyle.Minimized
                                             currentParallelProcessInfo.UseShellExecute = True
@@ -2408,8 +2474,8 @@ Public Class GenerationWorker
                                 Threading.Thread.Sleep(10000)
                             End While
 
-                            If keepRunning And keepRunningLocal And Not My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
-                                Tile.Comment = "Error " & Tile.TileName & "\level.dat Not found"
+                            If keepRunning And keepRunningLocal And Not IsTileWorldPainterExportReady(Foldername) Then
+                                Tile.Comment = "Error " & Tile.TileName & " WorldPainter export (.mca/level.dat) incomplete or not found"
                                 WriteLog(Tile.Comment, Tile.TileName)
                                 LatestMessage = Tile.TileName & ": " & Tile.Comment
                                 If Not ClassWorker.MyTilesSettings.continueGeneration Then
@@ -2494,6 +2560,16 @@ Public Class GenerationWorker
         WriteLog(If(IsResuming, "Resuming Complete Generation.", "Starting Complete Generation."))
 
         keepRunning = True
+        If Not IsResuming Then
+            ' Ensure stale WorldPainter exports from an earlier aborted map cannot mix into a fresh generation
+            Dim exportsDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "wpscript", "exports")
+            Try
+                If Directory.Exists(exportsDir) Then Directory.Delete(exportsDir, True)
+                Directory.CreateDirectory(exportsDir)
+            Catch ex As Exception
+                WriteLog($"Could not pre-clean wpscript\exports: {ex.Message}")
+            End Try
+        End If
         InitPendingSelectionState("Complete")
 
         Dim currentProcess As New Process
@@ -2764,7 +2840,10 @@ Public Class GenerationWorker
                             ' Granular QGIS-only resume relies on AreTileQgisImagesReady() so tiles whose QGIS PNGs are
                             ' already exported skip QGIS and proceed directly to GDAL (4-gdal.bat) + ImageMagick (5-magick.bat).
                             Dim skipTileImages As Boolean = False
-                            If IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
+                            If magickBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                skipTileImages = True
+                                Tile.GenerationProgress = 75
+                            ElseIf IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
                                 skipTileImages = True
                                 Tile.GenerationProgress = 75
                                 WriteLog("Resuming: reusing existing exported images", Tile.TileName)
@@ -2953,15 +3032,17 @@ Public Class GenerationWorker
                             If keepRunning And keepRunningLocal Then
                                 If wpBatchCompletedTiles.ContainsKey(Tile.TileName) Then
                                     Tile.GenerationProgress = 90
-                                ElseIf IsResuming AndAlso File.Exists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                ElseIf IsResuming AndAlso IsTileWorldPainterExportReady(Foldername) Then
                                     Tile.GenerationProgress = 90
                                     WriteLog("Resuming: reusing existing WorldPainter export", Tile.TileName)
                                 ElseIf AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
                                     Try
+                                        CleanIncompleteWorldPainterExport(Foldername)
                                         WpScriptBatchExport(Tile.TileName, False)
                                         WpScriptGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
 
-                                        If Not My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                        If Not IsTileWorldPainterExportReady(Foldername) Then
+                                            CleanIncompleteWorldPainterExport(Foldername)
                                             currentParallelProcessInfo.CreateNoWindow = False
                                             currentParallelProcessInfo.WindowStyle = ProcessWindowStyle.Minimized
                                             currentParallelProcessInfo.UseShellExecute = True
@@ -2986,8 +3067,8 @@ Public Class GenerationWorker
                                 Threading.Thread.Sleep(10000)
                             End While
 
-                            If keepRunning And keepRunningLocal And Not My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
-                                Tile.Comment = "Error " & Tile.TileName & "\level.dat Not found"
+                            If keepRunning And keepRunningLocal And Not IsTileWorldPainterExportReady(Foldername) Then
+                                Tile.Comment = "Error " & Tile.TileName & " WorldPainter export (.mca/level.dat) incomplete or not found"
                                 WriteLog(Tile.Comment, Tile.TileName)
                                 LatestMessage = Tile.TileName & ": " & Tile.Comment
                                 If Not ClassWorker.MyTilesSettings.continueGeneration Then
@@ -5305,7 +5386,8 @@ Public Class GenerationWorker
                 ScriptBatchFile.WriteLine($"""C:\Windows\system32\xcopy.exe"" /y ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\{NewTile}.png*""")
                 ScriptBatchFile.WriteLine($"""C:\Windows\system32\xcopy.exe"" /y ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\{NewTile}.png*""")
             End If
-            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{ClassWorker.MyTilesSettings.PathToScriptsFolder.Replace("\", "/")}/"" {ReplacedString} {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {MapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} {NewTile} {NewBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles}")
+            Dim bathyMultSingle As String = If(String.IsNullOrWhiteSpace(ClassWorker.MyWorldSettings.bathymetryScaleMultiplier), "1.0", ClassWorker.MyWorldSettings.bathymetryScaleMultiplier.Trim().Replace(",", "."))
+            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{ClassWorker.MyTilesSettings.PathToScriptsFolder.Replace("\", "/")}/"" {ReplacedString} {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {MapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} {NewTile} {NewBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles} """" {bathyMultSingle}")
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.WpScriptGeneration, "After")
             If ClassWorker.MyTilesSettings.cmdPause Or PauseForDebugging Then
@@ -5498,8 +5580,26 @@ Public Class GenerationWorker
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\settings.xml"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\selection.xml"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports\" & ClassWorker.MyWorldSettings.WorldName & "\session.lock"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
-            ' Single-process batch copy of all .mca region files (avoids spawning xcopy.exe hundreds of times; no extra temp copies)
-            ScriptBatchFile.WriteLine("powershell -NoProfile -Command ""Get-ChildItem -LiteralPath '" & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports' -Filter '*.mca' -Recurse -File | Copy-Item -Destination '" & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & "\region' -Force""")
+            ' Remove old .mca files in target save folder and copy ONLY .mca files belonging to the current selection
+            Dim combineListPath As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "batchfiles", "combine_folders.txt")
+            Dim validExportFolders As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+            If ClassWorker.MySelection IsNot Nothing AndAlso ClassWorker.MySelection.TilesList IsNot Nothing Then
+                For Each selTile In ClassWorker.MySelection.TilesList
+                    If String.IsNullOrWhiteSpace(selTile) Then Continue For
+                    If String.Equals(selTile, ClassWorker.MySelection.SpawnTile, StringComparison.OrdinalIgnoreCase) Then
+                        validExportFolders.Add(ClassWorker.MyWorldSettings.WorldName)
+                    ElseIf selTile.Contains("x") Then
+                        validExportFolders.Add("x" & selTile)
+                        validExportFolders.Add(selTile)
+                    Else
+                        validExportFolders.Add(selTile)
+                    End If
+                Next
+            End If
+            File.WriteAllLines(combineListPath, validExportFolders, System.Text.Encoding.ASCII)
+
+            ScriptBatchFile.WriteLine($"if exist ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\region\*.mca"" del /Q ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\region\*.mca""")
+            ScriptBatchFile.WriteLine("powershell -NoProfile -Command ""$exp = '" & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports'; $dst = '" & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & "\region'; $lst = '" & combineListPath & "'; $dirs = if (Test-Path -LiteralPath $lst) { Get-Content -LiteralPath $lst | Where-Object { $_ -ne '' } } else { @() }; if ($dirs.Count -gt 0) { foreach ($d in $dirs) { $p = Join-Path $exp $d; if (Test-Path -LiteralPath $p) { Get-ChildItem -LiteralPath $p -Filter '*.mca' -Recurse -File | Copy-Item -Destination $dst -Force } } } else { Get-ChildItem -LiteralPath $exp -Filter '*.mca' -Recurse -File | Copy-Item -Destination $dst -Force }""")
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.CombineGeneration, "After")
             If ClassWorker.MyTilesSettings.cmdPause Then
@@ -5664,6 +5764,7 @@ Public Class GenerationWorker
         scriptBatchFile.WriteLine($"set borders={ClassWorker.MyWorldSettings.borders}")
         scriptBatchFile.WriteLine($"set geofabrik={ClassWorker.MyWorldSettings.geofabrik}")
         scriptBatchFile.WriteLine($"set bathymetry={ClassWorker.MyWorldSettings.bathymetry}")
+        scriptBatchFile.WriteLine($"set bathymetryScaleMultiplier={If(String.IsNullOrWhiteSpace(ClassWorker.MyWorldSettings.bathymetryScaleMultiplier), "1.0", ClassWorker.MyWorldSettings.bathymetryScaleMultiplier.Trim().Replace(",", "."))}")
         scriptBatchFile.WriteLine($"set TerrainSource={ClassWorker.MyWorldSettings.TerrainSource}")
         scriptBatchFile.WriteLine($"set biomeSource={ClassWorker.MyWorldSettings.biomeSource}")
         scriptBatchFile.WriteLine($"set highways={ClassWorker.MyWorldSettings.highways}")

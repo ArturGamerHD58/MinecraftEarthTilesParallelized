@@ -307,6 +307,16 @@
                                     <CheckBox x:Name="chb_HeightmapErrorCorrection" Content="Heightmap Error Correction" IsChecked="True" />
                                     <CheckBox x:Name="chb_OfflineHeightmap" Content="High Quality heightmaps (Addon)" IsChecked="False"/>
                                     <CheckBox x:Name="chb_Bathymetry" Content="Bathymetry (Addon)" IsChecked="True"/>
+                                    <Label x:Name="lbl_BathymetryScale" Content="Bathymetry Depth Scale Multiplier"/>
+                                    <ComboBox x:Name="cbb_BathymetryScale">
+                                        <ComboBoxItem IsSelected="True" Content="1.0"/>
+                                        <ComboBoxItem Content="1.5"/>
+                                        <ComboBoxItem Content="2.0"/>
+                                        <ComboBoxItem Content="2.5"/>
+                                        <ComboBoxItem Content="3.0"/>
+                                        <ComboBoxItem Content="4.0"/>
+                                        <ComboBoxItem Content="5.0"/>
+                                    </ComboBox>
                                 </StackPanel>
                             </GroupBox>
                             <GroupBox Header="Terrain" Margin="10">

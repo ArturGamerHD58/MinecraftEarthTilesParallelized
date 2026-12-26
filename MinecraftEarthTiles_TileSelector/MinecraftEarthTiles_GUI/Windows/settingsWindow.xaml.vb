@@ -455,6 +455,9 @@ Public Class SettingsWindow
 
         chb_OfflineHeightmap.IsChecked = WorldSettings.offlineHeightmap
         chb_Bathymetry.IsChecked = WorldSettings.bathymetry
+        Dim bathyScaleVal As String = If(String.IsNullOrWhiteSpace(WorldSettings.bathymetryScaleMultiplier), "1.0", WorldSettings.bathymetryScaleMultiplier.Trim())
+        cbb_BathymetryScale.SelectedValue = bathyScaleVal
+        cbb_BathymetryScale.Text = bathyScaleVal
 
         If WorldSettings.TerrainSource = "High Quality Offline Terrain (Addon)" Or WorldSettings.TerrainSource = "Low Quality Offline Terrain" Or WorldSettings.TerrainSource = "Arcgis" Or WorldSettings.TerrainSource = "Google" Or WorldSettings.TerrainSource = "Bing" Then
             cbb_TerrainSource.SelectedValue = WorldSettings.TerrainSource
@@ -682,6 +685,7 @@ Public Class SettingsWindow
         LocalWorldSettings.geofabrik = CBool(chb_geofabrik.IsChecked)
         LocalWorldSettings.offlineHeightmap = CBool(chb_OfflineHeightmap.IsChecked)
         LocalWorldSettings.bathymetry = CBool(chb_Bathymetry.IsChecked)
+        LocalWorldSettings.bathymetryScaleMultiplier = If(String.IsNullOrWhiteSpace(cbb_BathymetryScale.Text), "1.0", cbb_BathymetryScale.Text.Trim())
         LocalWorldSettings.TerrainSource = cbb_TerrainSource.Text
         LocalWorldSettings.biomeSource = cbb_BiomeSource.Text
         LocalWorldSettings.highways = CBool(chb_highways.IsChecked)
