@@ -78,6 +78,47 @@ Public Class StartupWindow
         End If
         Check()
         ApplyTheme()
+        CheckUnfinishedGeneration()
+    End Sub
+
+    Private Sub CheckUnfinishedGeneration()
+        Try
+            If Not ClassWorker.HasUnfinishedGeneration() Then Return
+
+            Dim remainingTiles As Integer = 0
+            Dim totalTiles As Integer = 0
+            Dim worldName As String = ""
+            Dim mode As String = "Complete"
+            ClassWorker.GetUnfinishedGenerationInfo(remainingTiles, totalTiles, worldName, mode)
+
+            Dim countInfo As String = If(totalTiles > 0, $"{remainingTiles} of {totalTiles} tiles remaining", $"{remainingTiles} tile(s) remaining")
+            Dim promptText As String =
+                $"An unfinished generation was detected for '{worldName}' ({countInfo})." & Environment.NewLine & Environment.NewLine &
+                "Do you want to continue from where it stopped?" & Environment.NewLine & Environment.NewLine &
+                "• Yes: Resume generation (reusing completed files)" & Environment.NewLine &
+                "• No: Discard saved progress and start fresh"
+
+            Dim result = System.Windows.MessageBox.Show(
+                Me,
+                promptText,
+                "Resume Unfinished Generation",
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Question)
+
+            If result = System.Windows.MessageBoxResult.Yes Then
+                If ClassWorker.LoadUnfinishedGeneration() Then
+                    Check()
+                    Dim genWin As New GenerationWindow(True, mode)
+                    genWin.ShowDialog()
+                    Check()
+                End If
+            Else
+                ClassWorker.ClearUnfinishedGeneration()
+            End If
+        Catch ex As Exception
+            Dim MessageBox As New MessageBoxWindow(ex.Message)
+            MessageBox.ShowDialog()
+        End Try
     End Sub
 
     Private Sub ApplyTheme()

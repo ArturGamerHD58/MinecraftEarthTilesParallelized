@@ -19,11 +19,19 @@ Public Class GenerationWindow
     Public preview_Windows As PreviewWindow = Nothing
 
     Private MyGenerationWorker As GenerationWorker
+    Private ReadOnly _autoResume As Boolean = False
+    Private ReadOnly _resumeMode As String = "Complete"
+
+    Public Sub New(Optional autoResume As Boolean = False, Optional resumeMode As String = "Complete")
+        InitializeComponent()
+        _autoResume = autoResume
+        _resumeMode = If(String.IsNullOrEmpty(resumeMode), "Complete", resumeMode)
+    End Sub
 
     Private Sub Window_Loaded(sender As Object, e As RoutedEventArgs)
-        InitializeComponent()
         MyGenerationWorker = New GenerationWorker
         MyGenerationWorker.keepRunning = False
+        MyGenerationWorker.IsResuming = _autoResume
         AddHandler MyGenerationWorker.PropertyChanged, New PropertyChangedEventHandler(AddressOf PropertyChanged)
         MyGenerationWorker.CreateGeneration()
         dgr_Tiles.ItemsSource = MyGenerationWorker.MyGeneration
@@ -39,6 +47,19 @@ Public Class GenerationWindow
             End If
         End If
         ApplyTheme()
+
+        If _autoResume Then
+            Select Case _resumeMode
+                Case "ImagesOnly"
+                    ImagesOnly_Click(Nothing, Nothing)
+                Case "WorldPainterOnly"
+                    WorldPainterOnly_Click(Nothing, Nothing)
+                Case "OsmOnly"
+                    OsmOnly_Click(Nothing, Nothing)
+                Case Else
+                    Start_Click(Nothing, Nothing)
+            End Select
+        End If
     End Sub
 
     Private Sub ApplyTheme()
@@ -101,6 +122,7 @@ Public Class GenerationWindow
             Case "LatestMessage"
                 Dispatcher.Invoke(Sub()
                                       CalculateDuration()
+                                      dgr_Tiles.Items.Refresh()
                                   End Sub)
             Case "RefreshPreview"
                 Dispatcher.Invoke(Sub()
@@ -114,6 +136,10 @@ Public Class GenerationWindow
                         End
                     Else
                         Dispatcher.Invoke(Sub()
+                                              dgr_Tiles.Items.Refresh()
+                                              btn_Start.IsEnabled = True
+                                              mnu_Start.IsEnabled = True
+                                              btn_Stop.IsEnabled = False
                                               Dim MessageBox As New MessageBoxWindow("Generation for '" & ClassWorker.GetWorldSettings.WorldName & "' completed")
                                               MessageBox.ShowDialog()
                                               Close()
@@ -358,8 +384,21 @@ Public Class GenerationWindow
                     MyGenerationWorker.WriteLog(ex.Message)
                     MsgBox(ex.Message)
                 End Try
-                For Each SingleProcess In MyGenerationWorker.processList
-                    SingleProcess.Kill()
+                For Each SingleProcess In MyGenerationWorker.processList.ToList()
+                    Try
+                        If SingleProcess IsNot Nothing AndAlso Not SingleProcess.HasExited Then
+                            Dim tk As New ProcessStartInfo("taskkill.exe", $"/T /F /PID {SingleProcess.Id}") With {
+                                .CreateNoWindow = True,
+                                .WindowStyle = ProcessWindowStyle.Hidden,
+                                .UseShellExecute = False
+                            }
+                            Using p = Process.Start(tk)
+                                p.WaitForExit(5000)
+                            End Using
+                        End If
+                    Catch ex As Exception
+                        MyGenerationWorker.WriteLog(ex.Message)
+                    End Try
                 Next
                 Try
                     If Not MyGenerationWorker.neuerthread Is Nothing Then

@@ -49,7 +49,37 @@ if ( true ) {
 	var mod_Terralith = arguments[37];
 	var mod_williamWythers = arguments[38];
 	var mod_Create = arguments[39];
+	var keepWorldPainterFiles = (arguments.length > 40) ? arguments[40] : "True";
+	var batchManifestPath = (arguments.length > 41) ? arguments[41] : "";
 }
+
+// Shared immutable template caches (reused across tiles in persistent batch mode)
+var _wpLayerCache = {};
+var _wpTerrainCache = {};
+var _wpWorldCache = {};
+function _loadLayerCached(fullPath) {
+	if (!_wpLayerCache.hasOwnProperty(fullPath)) {
+		_wpLayerCache[fullPath] = _loadLayerCached(fullPath);
+	}
+	return _wpLayerCache[fullPath];
+}
+function _loadTerrainCached(fullPath) {
+	if (!_wpTerrainCache.hasOwnProperty(fullPath)) {
+		_wpTerrainCache[fullPath] = _loadTerrainCached(fullPath);
+	}
+	return _wpTerrainCache[fullPath];
+}
+function _loadWorldCached(fullPath) {
+	if (!_wpWorldCache.hasOwnProperty(fullPath)) {
+		_wpWorldCache[fullPath] = _loadWorldCached(fullPath);
+	}
+	return _wpWorldCache[fullPath];
+}
+
+function processSingleTile(directionLatitude, latitude, directionLongitute, longitute, heightmapName) {
+	var Myimage = null;
+	var PixelColor = null;
+
 
 	//shift calculations
 if ( true ) {
@@ -332,208 +362,208 @@ if ( true ) {
 	var chasmsLayer = wp.getLayer().withName("Chasms").go();
 	var populateLayer = wp.getLayer().withName("Populate").go();
 	
-	var riverLayer = wp.getLayer().fromFile(path+'wpscript/layer/river.layer').go();
-	var glacierLayer = wp.getLayer().fromFile(path+'wpscript/layer/glacier.layer').go();
-	var swampTerrain = wp.getLayer().fromFile(path+'wpscript/layer/swamp.layer').go();
+	var riverLayer = _loadLayerCached(path+'wpscript/layer/river.layer');
+	var glacierLayer = _loadLayerCached(path+'wpscript/layer/glacier.layer');
+	var swampTerrain = _loadLayerCached(path+'wpscript/layer/swamp.layer');
 
 	if ( settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var mangroveTerrain = wp.getLayer().fromFile(path+'wpscript/layer/mangroves_floor.layer').go();
-		var mangroveLayer = wp.getLayer().fromFile(path+'wpscript/schematics/mangroves.layer').go();
+		var mangroveTerrain = _loadLayerCached(path+'wpscript/layer/mangroves_floor.layer');
+		var mangroveLayer = _loadLayerCached(path+'wpscript/schematics/mangroves.layer');
 	}	
 	
 	if ( settingsMapVersion === "1-20" ) {
-		var cherryBlossumTreesLayer = wp.getLayer().fromFile(path+'wpscript/schematics/cherry_blossum_trees.layer').go();
+		var cherryBlossumTreesLayer = _loadLayerCached(path+'wpscript/schematics/cherry_blossum_trees.layer');
 	}
 
-	var mixedLayer = wp.getLayer().fromFile(path+'wpscript/layer/mixed_reduced.layer').go();
+	var mixedLayer = _loadLayerCached(path+'wpscript/layer/mixed_reduced.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var mixedLayer = wp.getLayer().fromFile(path+'wpscript/layer/mixed.layer').go();
+		var mixedLayer = _loadLayerCached(path+'wpscript/layer/mixed.layer');
 	}
 
-	var acaciaLayer = wp.getLayer().fromFile(path+'wpscript/layer/acacia.layer').go();
-	var shrubsLayer = wp.getLayer().fromFile(path+'wpscript/layer/shrubs.layer').go();
-	var shrubsLayerWithCactuses = wp.getLayer().fromFile(path+'wpscript/layer/shrubs_cactuses.layer').go();
+	var acaciaLayer = _loadLayerCached(path+'wpscript/layer/acacia.layer');
+	var shrubsLayer = _loadLayerCached(path+'wpscript/layer/shrubs.layer');
+	var shrubsLayerWithCactuses = _loadLayerCached(path+'wpscript/layer/shrubs_cactuses.layer');
 	
-	var herbsLayer = wp.getLayer().fromFile(path+'wpscript/layer/herbs_reduced.layer').go();
+	var herbsLayer = _loadLayerCached(path+'wpscript/layer/herbs_reduced.layer');
 	if ( settingsCrops === "False" ) {
-		var herbsLayer = wp.getLayer().fromFile(path+'wpscript/layer/herbs_reduced_without_crops.layer').go();
+		var herbsLayer = _loadLayerCached(path+'wpscript/layer/herbs_reduced_without_crops.layer');
 	}
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var herbsLayer = wp.getLayer().fromFile(path+'wpscript/layer/herbs.layer').go();
+		var herbsLayer = _loadLayerCached(path+'wpscript/layer/herbs.layer');
 		if ( settingsCrops === "False" ) {
-			var herbsLayer = wp.getLayer().fromFile(path+'wpscript/layer/herbs_without_crops.layer').go();
+			var herbsLayer = _loadLayerCached(path+'wpscript/layer/herbs_without_crops.layer');
 		}
 	}
 	
-	var grassLayer = wp.getLayer().fromFile(path+'wpscript/layer/grass.layer').go();
+	var grassLayer = _loadLayerCached(path+'wpscript/layer/grass.layer');
 
-	var bigRoadLayer = wp.getLayer().fromFile(path+'wpscript/roads/big_road.layer').go();
-	var middleRoadLayer = wp.getLayer().fromFile(path+'wpscript/roads/middle_road.layer').go();
+	var bigRoadLayer = _loadLayerCached(path+'wpscript/roads/big_road.layer');
+	var middleRoadLayer = _loadLayerCached(path+'wpscript/roads/middle_road.layer');
 	if ( settingsMapVersion === "1-12" || settingsMapVersion === "1-16" ) {
-		var middleRoadLayer = wp.getLayer().fromFile(path+'wpscript/roads/middle_road_old.layer').go();
+		var middleRoadLayer = _loadLayerCached(path+'wpscript/roads/middle_road_old.layer');
 	}
-	var bigRoadBridge1Layer = wp.getLayer().fromFile(path+'wpscript/roads/big_road_bridge_1.layer').go();
-	var middleRoadBridge1Layer = wp.getLayer().fromFile(path+'wpscript/roads/middle_road_bridge_1.layer').go();
-	var bigRoadBridge2Layer = wp.getLayer().fromFile(path+'wpscript/roads/big_road_bridge_2.layer').go();
-	var middleRoadBridge2Layer = wp.getLayer().fromFile(path+'wpscript/roads/middle_road_bridge_2.layer').go();
-	var bigRoadBridge3Layer = wp.getLayer().fromFile(path+'wpscript/roads/big_road_bridge_3.layer').go();
-	var middleRoadBridge3Layer = wp.getLayer().fromFile(path+'wpscript/roads/middle_road_bridge_3.layer').go();
+	var bigRoadBridge1Layer = _loadLayerCached(path+'wpscript/roads/big_road_bridge_1.layer');
+	var middleRoadBridge1Layer = _loadLayerCached(path+'wpscript/roads/middle_road_bridge_1.layer');
+	var bigRoadBridge2Layer = _loadLayerCached(path+'wpscript/roads/big_road_bridge_2.layer');
+	var middleRoadBridge2Layer = _loadLayerCached(path+'wpscript/roads/middle_road_bridge_2.layer');
+	var bigRoadBridge3Layer = _loadLayerCached(path+'wpscript/roads/big_road_bridge_3.layer');
+	var middleRoadBridge3Layer = _loadLayerCached(path+'wpscript/roads/middle_road_bridge_3.layer');
 
-	var farmDirtLayer = wp.getLayer().fromFile(path+'wpscript/farm/farm_dirt.layer').go();
-	var farmWheatLayer = wp.getLayer().fromFile(path+'wpscript/farm/farm_wheat.layer').go();
-	var farmPotatoesLayer = wp.getLayer().fromFile(path+'wpscript/farm/farm_potatoes.layer').go();
-	var farmCarrotsLayer = wp.getLayer().fromFile(path+'wpscript/farm/farm_carrots.layer').go();
-	var farmBeetrootLayer = wp.getLayer().fromFile(path+'wpscript/farm/farm_beetroot.layer').go();
-	var berryBushesLayer = wp.getLayer().fromFile(path+'wpscript/layer/berry_bushes.layer').go();
-	var quarryLayer = wp.getLayer().fromFile(path+'wpscript/layer/quarry.layer').go();
+	var farmDirtLayer = _loadLayerCached(path+'wpscript/farm/farm_dirt.layer');
+	var farmWheatLayer = _loadLayerCached(path+'wpscript/farm/farm_wheat.layer');
+	var farmPotatoesLayer = _loadLayerCached(path+'wpscript/farm/farm_potatoes.layer');
+	var farmCarrotsLayer = _loadLayerCached(path+'wpscript/farm/farm_carrots.layer');
+	var farmBeetrootLayer = _loadLayerCached(path+'wpscript/farm/farm_beetroot.layer');
+	var berryBushesLayer = _loadLayerCached(path+'wpscript/layer/berry_bushes.layer');
+	var quarryLayer = _loadLayerCached(path+'wpscript/layer/quarry.layer');
 
-	var borderLayer = wp.getLayer().fromFile(path+'wpscript/layer/border.layer').go();
+	var borderLayer = _loadLayerCached(path+'wpscript/layer/border.layer');
 
-	var spruceLayer = wp.getLayer().fromFile(path+'wpscript/layer/spruce_reduced.layer').go();
+	var spruceLayer = _loadLayerCached(path+'wpscript/layer/spruce_reduced.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var spruceLayer = wp.getLayer().fromFile(path+'wpscript/layer/spruce.layer').go();
+		var spruceLayer = _loadLayerCached(path+'wpscript/layer/spruce.layer');
 	}
 
-	var deciduousLayer = wp.getLayer().fromFile(path+'wpscript/layer/deciduous_reduced.layer').go();
+	var deciduousLayer = _loadLayerCached(path+'wpscript/layer/deciduous_reduced.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var deciduousLayer = wp.getLayer().fromFile(path+'wpscript/layer/deciduous.layer').go();
+		var deciduousLayer = _loadLayerCached(path+'wpscript/layer/deciduous.layer');
 	}
-	var evergreenLayer = wp.getLayer().fromFile(path+'wpscript/layer/jungle.layer').go();
-	var smallTreeEvergreenLayer = wp.getLayer().fromFile(path+'wpscript/layer/jungle_only_small.layer').go();
+	var evergreenLayer = _loadLayerCached(path+'wpscript/layer/jungle.layer');
+	var smallTreeEvergreenLayer = _loadLayerCached(path+'wpscript/layer/jungle_only_small.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var evergreenLayer = wp.getLayer().fromFile(path+'wpscript/layer/jungle_bamboo.layer').go();
-		var smallTreeEvergreenLayer = wp.getLayer().fromFile(path+'wpscript/layer/jungle_bamboo_only_small.layer').go();
+		var evergreenLayer = _loadLayerCached(path+'wpscript/layer/jungle_bamboo.layer');
+		var smallTreeEvergreenLayer = _loadLayerCached(path+'wpscript/layer/jungle_bamboo_only_small.layer');
 	}
 
-	var water1deep = wp.getLayer().fromFile(path+'wpscript/layer/water/water1deep.layer').go();
-	var water2deep = wp.getLayer().fromFile(path+'wpscript/layer/water/water2deep.layer').go();
-	var water3deep = wp.getLayer().fromFile(path+'wpscript/layer/water/water3deep.layer').go();
-	var water4deep = wp.getLayer().fromFile(path+'wpscript/layer/water/water4deep.layer').go();
-	var water5deep = wp.getLayer().fromFile(path+'wpscript/layer/water/water5deep.layer').go();
+	var water1deep = _loadLayerCached(path+'wpscript/layer/water/water1deep.layer');
+	var water2deep = _loadLayerCached(path+'wpscript/layer/water/water2deep.layer');
+	var water3deep = _loadLayerCached(path+'wpscript/layer/water/water3deep.layer');
+	var water4deep = _loadLayerCached(path+'wpscript/layer/water/water4deep.layer');
+	var water5deep = _loadLayerCached(path+'wpscript/layer/water/water5deep.layer');
 
-	var snow1deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow1deep.layer').go();
-	var snow2deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow2deep.layer').go();
-	var snow3deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow3deep.layer').go();
-	var snow4deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow4deep.layer').go();
-	var snow5deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow5deep.layer').go();
-	var snow6deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow6deep.layer').go();
-	var snow7deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow7deep.layer').go();
-	var snow8deep = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow8deep.layer').go();
-	var snowBlock = wp.getLayer().fromFile(path+'wpscript/layer/snow/snow_block.layer').go();
+	var snow1deep = _loadLayerCached(path+'wpscript/layer/snow/snow1deep.layer');
+	var snow2deep = _loadLayerCached(path+'wpscript/layer/snow/snow2deep.layer');
+	var snow3deep = _loadLayerCached(path+'wpscript/layer/snow/snow3deep.layer');
+	var snow4deep = _loadLayerCached(path+'wpscript/layer/snow/snow4deep.layer');
+	var snow5deep = _loadLayerCached(path+'wpscript/layer/snow/snow5deep.layer');
+	var snow6deep = _loadLayerCached(path+'wpscript/layer/snow/snow6deep.layer');
+	var snow7deep = _loadLayerCached(path+'wpscript/layer/snow/snow7deep.layer');
+	var snow8deep = _loadLayerCached(path+'wpscript/layer/snow/snow8deep.layer');
+	var snowBlock = _loadLayerCached(path+'wpscript/layer/snow/snow_block.layer');
 
-	var oceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/ocean_reduced.layer').go();
-	var deepOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/deep_ocean_reduced.layer').go();
-	var coldOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/cold_ocean_reduced.layer').go();
-	var deepColdOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/deep_cold_ocean_reduced.layer').go();
+	var oceanLayer = _loadLayerCached(path+'wpscript/ocean/ocean_reduced.layer');
+	var deepOceanLayer = _loadLayerCached(path+'wpscript/ocean/deep_ocean_reduced.layer');
+	var coldOceanLayer = _loadLayerCached(path+'wpscript/ocean/cold_ocean_reduced.layer');
+	var deepColdOceanLayer = _loadLayerCached(path+'wpscript/ocean/deep_cold_ocean_reduced.layer');
 	
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var oceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/ocean.layer').go();
-		var deepOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/deep_ocean.layer').go();
-		var coldOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/cold_ocean.layer').go();
-		var deepColdOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/deep_cold_ocean.layer').go();
+		var oceanLayer = _loadLayerCached(path+'wpscript/ocean/ocean.layer');
+		var deepOceanLayer = _loadLayerCached(path+'wpscript/ocean/deep_ocean.layer');
+		var coldOceanLayer = _loadLayerCached(path+'wpscript/ocean/cold_ocean.layer');
+		var deepColdOceanLayer = _loadLayerCached(path+'wpscript/ocean/deep_cold_ocean.layer');
 	}
 
-	var lukewarmOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/lukewarm_ocean.layer').go();
-	var deepLukewarmOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/deep_lukewarm_ocean.layer').go();
-	var warmOceanLayer = wp.getLayer().fromFile(path+'wpscript/ocean/warm_ocean.layer').go();
-	var warmOceanLayerWithoutCoral = wp.getLayer().fromFile(path+'wpscript/ocean/warm_ocean_nocoral.layer').go();
+	var lukewarmOceanLayer = _loadLayerCached(path+'wpscript/ocean/lukewarm_ocean.layer');
+	var deepLukewarmOceanLayer = _loadLayerCached(path+'wpscript/ocean/deep_lukewarm_ocean.layer');
+	var warmOceanLayer = _loadLayerCached(path+'wpscript/ocean/warm_ocean.layer');
+	var warmOceanLayerWithoutCoral = _loadLayerCached(path+'wpscript/ocean/warm_ocean_nocoral.layer');
 
 	var oceanTempImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ocean_temp.png').go();
 	var coralsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_corals.png').go();
 	var latitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_latitude.png').go();
 	var longitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_longitude.png').go();
 
-	var plainsLayer = wp.getLayer().fromFile(path+'wpscript/layer/temporary/plains.layer').go();
-	var desertLayer = wp.getLayer().fromFile(path+'wpscript/layer/temporary/desert.layer').go();
-	var savannahLayer = wp.getLayer().fromFile(path+'wpscript/layer/temporary/savannah.layer').go();
-	var tundraLayer = wp.getLayer().fromFile(path+'wpscript/layer/temporary/tundra.layer').go();
-	var jungleLayer = wp.getLayer().fromFile(path+'wpscript/layer/temporary/jungle.layer').go();
-	var halfetiRose = wp.getLayer().fromFile(path+'wpscript/layer/halfeti-rose.layer').go();
+	var plainsLayer = _loadLayerCached(path+'wpscript/layer/temporary/plains.layer');
+	var desertLayer = _loadLayerCached(path+'wpscript/layer/temporary/desert.layer');
+	var savannahLayer = _loadLayerCached(path+'wpscript/layer/temporary/savannah.layer');
+	var tundraLayer = _loadLayerCached(path+'wpscript/layer/temporary/tundra.layer');
+	var jungleLayer = _loadLayerCached(path+'wpscript/layer/temporary/jungle.layer');
+	var halfetiRose = _loadLayerCached(path+'wpscript/layer/halfeti-rose.layer');
 
-	var volcanoBorderLayer = wp.getLayer().fromFile(path+'wpscript/layer/volcano_obsidian_border.layer').go();
+	var volcanoBorderLayer = _loadLayerCached(path+'wpscript/layer/volcano_obsidian_border.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var volcanoBorderLayer = wp.getLayer().fromFile(path+'wpscript/layer/volcano_blackstone_border.layer').go();
+		var volcanoBorderLayer = _loadLayerCached(path+'wpscript/layer/volcano_blackstone_border.layer');
 	}
 
-	var endPortalLayer = wp.getLayer().fromFile(path+'wpscript/schematics/end_portal.layer').go();
-	var mobSpawnerLayer = wp.getLayer().fromFile(path+'wpscript/schematics/water_mob_spawners.layer').go();
-	var animalSpawnerLayer = wp.getLayer().fromFile(path+'wpscript/schematics/animal_spawners_reduced.layer').go();
+	var endPortalLayer = _loadLayerCached(path+'wpscript/schematics/end_portal.layer');
+	var mobSpawnerLayer = _loadLayerCached(path+'wpscript/schematics/water_mob_spawners.layer');
+	var animalSpawnerLayer = _loadLayerCached(path+'wpscript/schematics/animal_spawners_reduced.layer');
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" ) {
-		var animalSpawnerLayer = wp.getLayer().fromFile(path+'wpscript/schematics/animal_spawners.layer').go();
+		var animalSpawnerLayer = _loadLayerCached(path+'wpscript/schematics/animal_spawners.layer');
 	}
 	if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var mobSpawnerLayer = wp.getLayer().fromFile(path+'wpscript/schematics/new_water_mob_spawners.layer').go();
-		var animalSpawnerLayer = wp.getLayer().fromFile(path+'wpscript/schematics/new_animal_spawners.layer').go();
+		var mobSpawnerLayer = _loadLayerCached(path+'wpscript/schematics/new_water_mob_spawners.layer');
+		var animalSpawnerLayer = _loadLayerCached(path+'wpscript/schematics/new_animal_spawners.layer');
 	}
-	var eastereggCreatorLayer = wp.getLayer().fromFile(path+'wpscript/schematics/easter_egg_creator.layer').go();
+	var eastereggCreatorLayer = _loadLayerCached(path+'wpscript/schematics/easter_egg_creator.layer');
 
-	var coalOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/coal_ore.layer').go();
-	var coalDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/coal_deposit.layer').go();
-	var diamondOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/diamond_ore.layer').go();
-	var diamondDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/diamond_deposit.layer').go();
-	var emeraldOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/emerald_ore.layer').go();
-	var goldDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/gold_deposit.layer').go();
-	var goldOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/gold_ore.layer').go();
-	var ironDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/iron_deposit.layer').go();
-	var ironOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/iron_ore.layer').go();
-	var lapisOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/lapis_ore.layer').go();
-	var redstoneOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/redstone_ore.layer').go();
-	var redstoneDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/redstone_deposit.layer').go();
+	var coalOreLayer = _loadLayerCached(path+'wpscript/ores/coal_ore.layer');
+	var coalDepositLayer = _loadLayerCached(path+'wpscript/ores/coal_deposit.layer');
+	var diamondOreLayer = _loadLayerCached(path+'wpscript/ores/diamond_ore.layer');
+	var diamondDepositLayer = _loadLayerCached(path+'wpscript/ores/diamond_deposit.layer');
+	var emeraldOreLayer = _loadLayerCached(path+'wpscript/ores/emerald_ore.layer');
+	var goldDepositLayer = _loadLayerCached(path+'wpscript/ores/gold_deposit.layer');
+	var goldOreLayer = _loadLayerCached(path+'wpscript/ores/gold_ore.layer');
+	var ironDepositLayer = _loadLayerCached(path+'wpscript/ores/iron_deposit.layer');
+	var ironOreLayer = _loadLayerCached(path+'wpscript/ores/iron_ore.layer');
+	var lapisOreLayer = _loadLayerCached(path+'wpscript/ores/lapis_ore.layer');
+	var redstoneOreLayer = _loadLayerCached(path+'wpscript/ores/redstone_ore.layer');
+	var redstoneDepositLayer = _loadLayerCached(path+'wpscript/ores/redstone_deposit.layer');
 	
 	if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var deepslateCopperOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/copper_ore_deepslate.layer').go();
-		var deepslateCopperDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/copper_deposit_deepslate.layer').go();
-		var deepslateDiamondOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/diamond_ore_deepslate.layer').go();
-		var deepslateDiamondDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/diamond_deposit_deepslate.layer').go();
-		var deepslateEmeraldOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/emerald_ore_deepslate.layer').go();
-		var deepslateGoldDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/gold_deposit_deepslate.layer').go();
-		var deepslateGoldOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/gold_ore_deepslate.layer').go();
-		var deepslateIronDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/iron_deposit_deepslate.layer').go();
-		var deepslateIronOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/iron_ore_deepslate.layer').go();
-		var deepslateLapisOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/lapis_ore_deepslate.layer').go();
-		var deepslateRedstoneOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/redstone_ore_deepslate.layer').go();
-		var deepslateRedstoneDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/redstone_deposit_deepslate.layer').go();
-		var clayDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/clay_deposit.layer').go();
-		var quartzBlockLayer = wp.getLayer().fromFile(path+'wpscript/ores/quartz_block.layer').go();
-		var quartzDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/quartz_deposit.layer').go();
-		var clayDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/clay_deposit.layer').go();
-		var dirtDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/dirt_deposit.layer').go();
-		var gravelDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/gravel_deposit.layer').go();
-		var redSandDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/red_sand_deposit.layer').go();
-		var sandDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/sand_deposit.layer').go();
-		var andesiteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/andesite_deposit.layer').go();
-		var dioriteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/diorite_deposit.layer').go();
-		var graniteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/granite_deposit.layer').go();
-		var undergroundLavaLayer = wp.getLayer().fromFile(path+'wpscript/ores/underground_lava.layer').go();
-		var undergroundLavaLakeLayer = wp.getLayer().fromFile(path+'wpscript/ores/lava_lake.layer').go();
-		var undergroundWaterLayer = wp.getLayer().fromFile(path+'wpscript/ores/underground_water.layer').go();
+		var deepslateCopperOreLayer = _loadLayerCached(path+'wpscript/ores/copper_ore_deepslate.layer');
+		var deepslateCopperDepositLayer = _loadLayerCached(path+'wpscript/ores/copper_deposit_deepslate.layer');
+		var deepslateDiamondOreLayer = _loadLayerCached(path+'wpscript/ores/diamond_ore_deepslate.layer');
+		var deepslateDiamondDepositLayer = _loadLayerCached(path+'wpscript/ores/diamond_deposit_deepslate.layer');
+		var deepslateEmeraldOreLayer = _loadLayerCached(path+'wpscript/ores/emerald_ore_deepslate.layer');
+		var deepslateGoldDepositLayer = _loadLayerCached(path+'wpscript/ores/gold_deposit_deepslate.layer');
+		var deepslateGoldOreLayer = _loadLayerCached(path+'wpscript/ores/gold_ore_deepslate.layer');
+		var deepslateIronDepositLayer = _loadLayerCached(path+'wpscript/ores/iron_deposit_deepslate.layer');
+		var deepslateIronOreLayer = _loadLayerCached(path+'wpscript/ores/iron_ore_deepslate.layer');
+		var deepslateLapisOreLayer = _loadLayerCached(path+'wpscript/ores/lapis_ore_deepslate.layer');
+		var deepslateRedstoneOreLayer = _loadLayerCached(path+'wpscript/ores/redstone_ore_deepslate.layer');
+		var deepslateRedstoneDepositLayer = _loadLayerCached(path+'wpscript/ores/redstone_deposit_deepslate.layer');
+		var clayDepositLayer = _loadLayerCached(path+'wpscript/ores/clay_deposit.layer');
+		var quartzBlockLayer = _loadLayerCached(path+'wpscript/ores/quartz_block.layer');
+		var quartzDepositLayer = _loadLayerCached(path+'wpscript/ores/quartz_deposit.layer');
+		var clayDepositLayer = _loadLayerCached(path+'wpscript/ores/clay_deposit.layer');
+		var dirtDepositLayer = _loadLayerCached(path+'wpscript/ores/dirt_deposit.layer');
+		var gravelDepositLayer = _loadLayerCached(path+'wpscript/ores/gravel_deposit.layer');
+		var redSandDepositLayer = _loadLayerCached(path+'wpscript/ores/red_sand_deposit.layer');
+		var sandDepositLayer = _loadLayerCached(path+'wpscript/ores/sand_deposit.layer');
+		var andesiteDepositLayer = _loadLayerCached(path+'wpscript/ores/andesite_deposit.layer');
+		var dioriteDepositLayer = _loadLayerCached(path+'wpscript/ores/diorite_deposit.layer');
+		var graniteDepositLayer = _loadLayerCached(path+'wpscript/ores/granite_deposit.layer');
+		var undergroundLavaLayer = _loadLayerCached(path+'wpscript/ores/underground_lava.layer');
+		var undergroundLavaLakeLayer = _loadLayerCached(path+'wpscript/ores/lava_lake.layer');
+		var undergroundWaterLayer = _loadLayerCached(path+'wpscript/ores/underground_water.layer');
 	} else {
-		var clayDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/clay_deposit_reduced.layer').go();
-		var quartzBlockLayer = wp.getLayer().fromFile(path+'wpscript/ores/quartz_block_reduced.layer').go();
-		var quartzDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/quartz_deposit_reduced.layer').go();
-		var clayDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/clay_deposit_reduced.layer').go();
-		var dirtDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/dirt_deposit_reduced.layer').go();
-		var gravelDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/gravel_deposit_reduced.layer').go();
-		var redSandDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/red_sand_deposit_reduced.layer').go();
-		var sandDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/sand_deposit_reduced.layer').go();
-		var andesiteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/andesite_deposit_reduced.layer').go();
-		var dioriteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/diorite_deposit_reduced.layer').go();
-		var graniteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/granite_deposit_reduced.layer').go();
-		var undergroundLavaLayer = wp.getLayer().fromFile(path+'wpscript/ores/underground_lava_reduced.layer').go();
-		var undergroundLavaLakeLayer = wp.getLayer().fromFile(path+'wpscript/ores/lava_lake_reduced.layer').go();
-		var undergroundWaterLayer = wp.getLayer().fromFile(path+'wpscript/ores/underground_water_reduced.layer').go();
+		var clayDepositLayer = _loadLayerCached(path+'wpscript/ores/clay_deposit_reduced.layer');
+		var quartzBlockLayer = _loadLayerCached(path+'wpscript/ores/quartz_block_reduced.layer');
+		var quartzDepositLayer = _loadLayerCached(path+'wpscript/ores/quartz_deposit_reduced.layer');
+		var clayDepositLayer = _loadLayerCached(path+'wpscript/ores/clay_deposit_reduced.layer');
+		var dirtDepositLayer = _loadLayerCached(path+'wpscript/ores/dirt_deposit_reduced.layer');
+		var gravelDepositLayer = _loadLayerCached(path+'wpscript/ores/gravel_deposit_reduced.layer');
+		var redSandDepositLayer = _loadLayerCached(path+'wpscript/ores/red_sand_deposit_reduced.layer');
+		var sandDepositLayer = _loadLayerCached(path+'wpscript/ores/sand_deposit_reduced.layer');
+		var andesiteDepositLayer = _loadLayerCached(path+'wpscript/ores/andesite_deposit_reduced.layer');
+		var dioriteDepositLayer = _loadLayerCached(path+'wpscript/ores/diorite_deposit_reduced.layer');
+		var graniteDepositLayer = _loadLayerCached(path+'wpscript/ores/granite_deposit_reduced.layer');
+		var undergroundLavaLayer = _loadLayerCached(path+'wpscript/ores/underground_lava_reduced.layer');
+		var undergroundLavaLakeLayer = _loadLayerCached(path+'wpscript/ores/lava_lake_reduced.layer');
+		var undergroundWaterLayer = _loadLayerCached(path+'wpscript/ores/underground_water_reduced.layer');
 	}
 	
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var netheriteDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/netherite_deposit.layer').go();
+		var netheriteDepositLayer = _loadLayerCached(path+'wpscript/ores/netherite_deposit.layer');
 	}
 	if ( settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var tuffDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/tuff_deposit.layer').go();
-		var dripstoneDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/dripstone_deposit.layer').go();
-		var copperOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/copper_ore.layer').go();
-		var copperDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/copper_deposit.layer').go();
-		var dripleafsLayer = wp.getLayer().fromFile(path+'wpscript/schematics/dripleafs.layer').go();
-		var amethystGeodesLayer = wp.getLayer().fromFile(path+'wpscript/schematics/amethyst_geodes.layer').go();
+		var tuffDepositLayer = _loadLayerCached(path+'wpscript/ores/tuff_deposit.layer');
+		var dripstoneDepositLayer = _loadLayerCached(path+'wpscript/ores/dripstone_deposit.layer');
+		var copperOreLayer = _loadLayerCached(path+'wpscript/ores/copper_ore.layer');
+		var copperDepositLayer = _loadLayerCached(path+'wpscript/ores/copper_deposit.layer');
+		var dripleafsLayer = _loadLayerCached(path+'wpscript/schematics/dripleafs.layer');
+		var amethystGeodesLayer = _loadLayerCached(path+'wpscript/schematics/amethyst_geodes.layer');
 	}
 
 	var bathymetryImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png').go();
@@ -558,19 +588,13 @@ if ( true ) {
 	
 	//load the correct platform Format from the existing *.world files for the heightmap import
 	if ( settingsMapVersion === "1-12" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-12.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-16" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-16.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-16.world');
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-17" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-17.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-17.world');
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-18" && tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 ) ) {
 		var world2 = wp.getWorld()
@@ -593,9 +617,7 @@ if ( true ) {
 			.go();
 		var platformMapFormat = world2.getPlatform();
 	} else {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-12.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
 		var platformMapFormat = world2.getPlatform();
 	}
 	
@@ -751,21 +773,15 @@ if ( true ) {
 
 	//load the correct GameTypes from the existing *.world files
 	if ( settingsMapVersion === "1-12" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-12.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( settingsMapVersion === "1-16" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-16.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-16.world');
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( settingsMapVersion === "1-17" ) {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-17.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-17.world');
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( ( verticalScale === 30 || verticalScale === 25 || verticalScale === 20 || verticalScale === 15 || verticalScale === 10 || verticalScale === 5 ) && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) && tilesPerMap === 1) {
@@ -781,9 +797,7 @@ if ( true ) {
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else {
-		var world2 = wp.getWorld()
-			.fromFile(path+'wpscript/1-12.world')
-			.go();
+		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	}
@@ -861,14 +875,14 @@ if ( true ) {
 	//terrain import (important! after the world was created)
 if ( true ) {
 
-	var terrain = wp.getTerrain().fromFile(path+'wpscript/terrain/ice.terrain').go();
+	var terrain = _loadTerrainCached(path+'wpscript/terrain/ice.terrain');
 	var iceTerrain = wp.installCustomTerrain(terrain).toWorld(world).inSlot(1).go(); //Slot 1 = 47 see Documentation
-	var terrain = wp.getTerrain().fromFile(path+'wpscript/terrain/gray_concrete.terrain').go();
+	var terrain = _loadTerrainCached(path+'wpscript/terrain/gray_concrete.terrain');
 	var greyConcreteTerrain = wp.installCustomTerrain(terrain).toWorld(world).inSlot(2).go(); //Slot 2 = 48 see Documentation
-	var terrain = wp.getTerrain().fromFile(path+'wpscript/terrain/jungle_steep.terrain').go();
+	var terrain = _loadTerrainCached(path+'wpscript/terrain/jungle_steep.terrain');
 	var jungleSteepTerrain = wp.installCustomTerrain(terrain).toWorld(world).inSlot(3).go(); //Slot 3 = 49 see Documentation
 	if ( settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var terrain = wp.getTerrain().fromFile(path+'wpscript/terrain/snow_powder_snow.terrain').go();
+		var terrain = _loadTerrainCached(path+'wpscript/terrain/snow_powder_snow.terrain');
 		var importedPowderSnowTerrain = wp.installCustomTerrain(terrain).toWorld(world).inSlot(5).go(); //Slot 5 = 51 see Documentation
 	}
 	if ( settingsVanillaPopulation === "False" ) {
@@ -6035,12 +6049,12 @@ if ( settingsVanillaPopulation === "False" ) {
 	
 	if ( mod_Create === "True" ) {
 		
-		var mod_Create_zincOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_zinc_ore.layer').go();
-		var mod_Create_deepslateZincOreLayer = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_zinc_ore_deepslate.layer').go();
+		var mod_Create_zincOreLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_ore.layer');
+		var mod_Create_deepslateZincOreLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_ore_deepslate.layer');
 		
-		var mod_Create_veridium = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_veridium.layer').go();
-		var mod_Create_crimsite = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_crimsite.layer').go();
-		var mod_Create_limestone = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_limestone.layer').go();
+		var mod_Create_veridium = _loadLayerCached(path+'wpscript/ores/mods/create_veridium.layer');
+		var mod_Create_crimsite = _loadLayerCached(path+'wpscript/ores/mods/create_crimsite.layer');
+		var mod_Create_limestone = _loadLayerCached(path+'wpscript/ores/mods/create_limestone.layer');
 		
 		wp.applyLayer(mod_Create_zincOreLayer)
 			.toWorld(world)
@@ -6461,8 +6475,8 @@ if ( settingsOres === "True" ) {
 	if ( mod_Create === "True" ) {
 		
 		var mod_Create_zincImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_zinc.png').go();
-		var mod_Create_zincDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_zinc_deposit.layer').go();
-		var mod_Create_deepslateZincDepositLayer = wp.getLayer().fromFile(path+'wpscript/ores/mods/create_zinc_deposit_deepslate.layer').go();
+		var mod_Create_zincDepositLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_deposit.layer');
+		var mod_Create_deepslateZincDepositLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_deposit_deepslate.layer');
 		
 		wp.applyHeightMap(mod_Create_zincImage) 
 			.toWorld(world)
@@ -6543,12 +6557,14 @@ if ( settingsVanillaPopulation === "True" && ( settingsMapVersion === "1-12" || 
 	//export
 if ( true ) {
 
-	//last but not least, save the world
-	wp.saveWorld(world)
-		.toFile(path+'wpscript/worldpainter_files/'+tile+'.world')
-		.go();
+	//last but not least, save the world (skip disk write when keepWorldPainterFiles is False)
+	if ( keepWorldPainterFiles !== "False" ) {
+		wp.saveWorld(world)
+			.toFile(path+'wpscript/worldpainter_files/'+tile+'.world')
+			.go();
 
-	print("*.world file saved");
+		print("*.world file saved");
+	}
 
 	//and export the world
 	wp.exportWorld(world)
@@ -6558,4 +6574,37 @@ if ( true ) {
 	world = null;
 	print("world exported");
 
+}
+
+}
+
+// Entry point: batch mode if batchManifestPath (arguments[41]) is provided, otherwise single-tile mode
+if ( batchManifestPath && batchManifestPath !== "" ) {
+	var _manifestFile = new java.io.File(batchManifestPath);
+	if ( _manifestFile.isFile() ) {
+		var _br = new java.io.BufferedReader(new java.io.FileReader(_manifestFile));
+		var _line;
+		while ( (_line = _br.readLine()) !== null ) {
+			_line = String(_line).trim();
+			if ( _line === "" ) continue;
+			var _parts = _line.split("|");
+			if ( _parts.length < 6 ) continue;
+			var _dLat = _parts[0];
+			var _lat = parseInt(_parts[1]);
+			var _dLon = _parts[2];
+			var _lon = parseInt(_parts[3]);
+			var _hmName = _parts[4];
+			var _tileId = _parts[5];
+			try {
+				print("BATCH_TILE_START:" + _tileId);
+				processSingleTile(_dLat, _lat, _dLon, _lon, _hmName);
+				print("BATCH_TILE_DONE:" + _tileId);
+			} catch (e) {
+				print("BATCH_TILE_ERR:" + _tileId + ":" + e);
+			}
+		}
+		_br.close();
+	}
+} else {
+	processSingleTile(directionLatitude, latitude, directionLongitute, longitute, heightmapName);
 }

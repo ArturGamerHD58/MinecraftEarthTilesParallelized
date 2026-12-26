@@ -15,11 +15,16 @@ Public Class GenerationWorker
     Private qgisWorkerSlots As ConcurrentQueue(Of Integer) = New ConcurrentQueue(Of Integer)()
     Private maxParallelQgisCount As Integer = 1
     Private worldPainterSemaphore As SemaphoreSlim
+    Private ReadOnly gdalHqSemaphore As SemaphoreSlim = New SemaphoreSlim(1, 1)
     Private ReadOnly qgisWorkspaceInitLock As New Object()
     Private spatialIndexesChecked As Boolean = False
     Private ReadOnly stateSaveLock As New Object()
+    Private pendingSelection As Selection = Nothing
     Private qgisBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
+    Private gdalBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
+    Private wpBatchCompletedTiles As ConcurrentDictionary(Of String, Boolean) = New ConcurrentDictionary(Of String, Boolean)()
     Public keepRunning As Boolean = True
+    Public IsResuming As Boolean = False
 
     Public pause As Boolean = False
 
@@ -204,32 +209,113 @@ Public Class GenerationWorker
         End If
 
         For Each rootDir In roots
-            Try
-                For Each shpPath In Directory.GetFiles(rootDir, "*.shp", SearchOption.AllDirectories)
-                    Try
-                        Dim fi As New FileInfo(shpPath)
-                        If fi.Length < 10L * 1024L * 1024L Then Continue For
-                        Dim qixPath As String = Path.ChangeExtension(shpPath, ".qix")
-                        If File.Exists(qixPath) Then Continue For
+            IndexShapefilesInDirectory(rootDir, 10L * 1024L * 1024L, ogrInfoExe, o4wEnv)
+        Next
 
-                        Dim layerName As String = Path.GetFileNameWithoutExtension(shpPath)
-                        WriteLog($"Creating spatial index (.qix) for {fi.Name}...")
-                        Dim cmdLine As String = If(File.Exists(o4wEnv),
-                            $"/c call ""{o4wEnv}"" && ""{ogrInfoExe}"" -sql ""CREATE SPATIAL INDEX ON \""{layerName}\"""" ""{shpPath}""",
-                            $"/c ""{ogrInfoExe}"" -sql ""CREATE SPATIAL INDEX ON \""{layerName}\"""" ""{shpPath}""")
-                        Dim psi As New ProcessStartInfo("cmd.exe", cmdLine) With {
-                            .CreateNoWindow = True,
-                            .WindowStyle = ProcessWindowStyle.Hidden,
-                            .UseShellExecute = False
-                        }
-                        Using p As Process = Process.Start(psi)
-                            p.WaitForExit()
-                        End Using
-                    Catch ex As Exception
-                        WriteLog($"Spatial index error for {shpPath}: {ex.Message}")
+        ' In Full Earth mode, also index osm\all shapefiles (>= 1 MB) and build indexed _idx_*.shp + .qix for large .osm files (e.g. multi-GB river.osm)
+        If ClassWorker.MyWorldSettings.generateFullEarth AndAlso Not String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToTempOSM) Then
+            Dim allOsmDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToTempOSM, "osm", "all")
+            If Directory.Exists(allOsmDir) Then
+                IndexShapefilesInDirectory(allOsmDir, 1L * 1024L * 1024L, ogrInfoExe, o4wEnv)
+                EnsureOsmAllIndexedShapefiles(allOsmDir, o4wEnv)
+            End If
+        End If
+    End Sub
+
+    Private Sub IndexShapefilesInDirectory(rootDir As String, minBytes As Long, ogrInfoExe As String, o4wEnv As String)
+        Try
+            For Each shpPath In Directory.GetFiles(rootDir, "*.shp", SearchOption.AllDirectories)
+                Try
+                    Dim fi As New FileInfo(shpPath)
+                    If fi.Length < minBytes Then Continue For
+                    Dim qixPath As String = Path.ChangeExtension(shpPath, ".qix")
+                    If File.Exists(qixPath) AndAlso File.GetLastWriteTimeUtc(qixPath) >= fi.LastWriteTimeUtc Then Continue For
+
+                    Dim layerName As String = Path.GetFileNameWithoutExtension(shpPath)
+                    WriteLog($"Creating spatial index (.qix) for {fi.Name}...")
+                    LatestMessage = $"Creating spatial index (.qix) for {fi.Name}..."
+                    Dim cmdLine As String = If(File.Exists(o4wEnv),
+                        $"/c call ""{o4wEnv}"" && ""{ogrInfoExe}"" -sql ""CREATE SPATIAL INDEX ON \""{layerName}\"""" ""{shpPath}""",
+                        $"/c ""{ogrInfoExe}"" -sql ""CREATE SPATIAL INDEX ON \""{layerName}\"""" ""{shpPath}""")
+                    Dim psi As New ProcessStartInfo("cmd.exe", cmdLine) With {
+                        .CreateNoWindow = True,
+                        .WindowStyle = ProcessWindowStyle.Hidden,
+                        .UseShellExecute = False
+                    }
+                    Using p As Process = Process.Start(psi)
+                        p.WaitForExit()
+                    End Using
+                Catch ex As Exception
+                    WriteLog($"Spatial index error for {shpPath}: {ex.Message}")
+                End Try
+            Next
+        Catch
+        End Try
+    End Sub
+
+    Private Function GetOsmLinePointIndexSpecs() As List(Of Tuple(Of String, String, String))
+        Return New List(Of Tuple(Of String, String, String)) From {
+            Tuple.Create("river", "SELECT osm_id FROM lines WHERE \""other_tags\"" != '%\""intermittent\""=>\""yes\""%' AND \""name\"" != ''", "LINESTRING"),
+            Tuple.Create("stream", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("highway", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("big_road", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("middle_road", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("small_road", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("border", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("stateborder", "SELECT osm_id FROM lines", "LINESTRING"),
+            Tuple.Create("aerodrome", "SELECT osm_id FROM points", "POINT"),
+            Tuple.Create("volcano", "SELECT osm_id FROM points", "POINT")
+        }
+    End Function
+
+    Private Sub EnsureOsmAllIndexedShapefiles(allOsmDir As String, o4wEnv As String)
+        If Not HasOgr2Ogr() Then Return
+        Dim ogr2ogrExe As String = Path.Combine(ClassWorker.MyTilesSettings.PathToQGIS, "bin", "ogr2ogr.exe")
+
+        For Each spec In GetOsmLinePointIndexSpecs()
+            Dim stem As String = spec.Item1
+            Dim sqlExpr As String = spec.Item2
+            Dim geomType As String = spec.Item3
+            Dim srcOsm As String = Path.Combine(allOsmDir, $"{stem}.osm")
+            If Not File.Exists(srcOsm) Then Continue For
+
+            Try
+                Dim osmInfo As New FileInfo(srcOsm)
+                ' Skip empty.osm (~97 bytes) or tiny files (< 512 KB) where direct .osm read is already instant
+                If osmInfo.Length < 512L * 1024L Then Continue For
+
+                Dim outShp As String = Path.Combine(allOsmDir, $"_idx_{stem}.shp")
+                Dim outQix As String = Path.Combine(allOsmDir, $"_idx_{stem}.qix")
+                If File.Exists(outShp) AndAlso File.Exists(outQix) AndAlso File.GetLastWriteTimeUtc(outShp) >= osmInfo.LastWriteTimeUtc Then
+                    Continue For
+                End If
+
+                Dim mbSize As Double = Math.Round(osmInfo.Length / (1024.0 * 1024.0), 1)
+                WriteLog($"Indexing {stem}.osm ({mbSize} MB) -> _idx_{stem}.shp + .qix...")
+                LatestMessage = $"Indexing {stem}.osm ({mbSize} MB) for fast QGIS queries..."
+
+                Dim ogrArgs As String = $"""{ogr2ogrExe}"" -overwrite -f ""ESRI Shapefile"" -lco SPATIAL_INDEX=YES ""{outShp}"" ""{srcOsm}"" -sql ""{sqlExpr}"" -nlt {geomType}"
+                Dim cmdLine As String = If(File.Exists(o4wEnv),
+                    $"/c call ""{o4wEnv}"" && set GDAL_CACHEMAX=512 && {ogrArgs}",
+                    $"/c set GDAL_CACHEMAX=512 && {ogrArgs}")
+                Dim psi As New ProcessStartInfo("cmd.exe", cmdLine) With {
+                    .CreateNoWindow = True,
+                    .WindowStyle = ProcessWindowStyle.Hidden,
+                    .UseShellExecute = False
+                }
+                Using p As Process = Process.Start(psi)
+                    p.WaitForExit()
+                End Using
+
+                Dim outDbf As String = Path.Combine(allOsmDir, $"_idx_{stem}.dbf")
+                If File.Exists(outDbf) Then
+                    Try
+                        File.Delete(outDbf)
+                    Catch
                     End Try
-                Next
-            Catch
+                End If
+            Catch ex As Exception
+                WriteLog($"Error indexing {srcOsm}: {ex.Message}")
             End Try
         Next
     End Sub
@@ -381,6 +467,506 @@ Public Class GenerationWorker
         Return "qgis-bin.exe"
     End Function
 
+    Private Function HasOfflineHqHeightmap() As Boolean
+        If Not ClassWorker.MyWorldSettings.offlineHeightmap Then Return False
+        If String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToQGISProjectHeightmapAddon) Then Return False
+        Return File.Exists(Path.Combine(ClassWorker.MyTilesSettings.PathToQGISProjectHeightmapAddon, "TifFiles", "HQheightmap.tif"))
+    End Function
+
+    Private Function IsTileWithinOfflineHqBounds(tileName As String) As Boolean
+        If String.IsNullOrEmpty(tileName) OrElse tileName.Length < 7 OrElse tileName.Contains("x") Then Return False
+        Dim latiDir As String = tileName.Substring(0, 1)
+        Dim latiNum As Integer = 0
+        If Not Int32.TryParse(tileName.Substring(1, 2), latiNum) Then Return False
+        Dim tilesPerMap As Integer = CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16)
+        Dim borderS As Double
+        Dim borderN As Double
+        If latiDir = "N" Then
+            borderS = latiNum - tilesPerMap + 1
+            borderN = latiNum + 1
+        Else
+            borderS = (-1 * latiNum) - tilesPerMap + 1
+            borderN = (-1 * latiNum) + 1
+        End If
+        Return (borderN <= 84.0 AndAlso borderS >= -84.0)
+    End Function
+
+    Private Function IsFullEarthOsmAllReady() As Boolean
+        If String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToTempOSM) Then Return False
+        Dim allDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToTempOSM, "osm", "all")
+        If Not Directory.Exists(allDir) Then Return False
+        Return File.Exists(Path.Combine(allDir, "river.osm")) AndAlso
+               File.Exists(Path.Combine(allDir, "volcano.osm")) AndAlso
+               File.Exists(Path.Combine(allDir, "water.shp"))
+    End Function
+
+    ' NOTE: Checks whether all QGIS export stages (basescript.txt + optional bathymetry/terrain/heightmap addons)
+    ' already completed for a tile. Relies on '_zirconium.png' and '{Tile}.png' being the final outputs of
+    ' basescript.txt, followed sequentially by '_bathymetry.png', '_terrain.png', and '{Tile}.png' in addon scripts.
+    Private Function AreTileQgisImagesReady(tileName As String) As Boolean
+        Try
+            Dim tileDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "image_exports", tileName)
+            If Not Directory.Exists(tileDir) Then Return False
+
+            Dim zirconiumPng As String = Path.Combine(tileDir, $"{tileName}_zirconium.png")
+            Dim terrainPng As String = Path.Combine(tileDir, $"{tileName}_terrain.png")
+            Dim previewPng As String = Path.Combine(tileDir, $"{tileName}.png")
+
+            If Not File.Exists(zirconiumPng) OrElse (New FileInfo(zirconiumPng)).Length = 0 Then Return False
+            If Not File.Exists(terrainPng) OrElse (New FileInfo(terrainPng)).Length = 0 Then Return False
+            If Not File.Exists(previewPng) OrElse (New FileInfo(previewPng)).Length = 0 Then Return False
+
+            Dim bathyPng As String = Path.Combine(tileDir, $"{tileName}_bathymetry.png")
+            If ClassWorker.MyWorldSettings.bathymetry Then
+                If Not File.Exists(bathyPng) OrElse (New FileInfo(bathyPng)).Length = 0 Then Return False
+            End If
+
+            Dim zircTime As DateTime = File.GetLastWriteTimeUtc(zirconiumPng)
+            Dim useHqTerrain As Boolean = (ClassWorker.MyWorldSettings.TerrainSource = "High Quality Offline Terrain (Addon)")
+            If useHqTerrain Then
+                If File.GetLastWriteTimeUtc(terrainPng) < zircTime Then Return False
+            End If
+
+            If ClassWorker.MyWorldSettings.offlineHeightmap Then
+                Dim prevStageTime As DateTime = zircTime
+                If useHqTerrain Then
+                    prevStageTime = File.GetLastWriteTimeUtc(terrainPng)
+                ElseIf ClassWorker.MyWorldSettings.bathymetry Then
+                    prevStageTime = File.GetLastWriteTimeUtc(bathyPng)
+                End If
+                If File.GetLastWriteTimeUtc(previewPng) < prevStageTime Then Return False
+            End If
+
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    ' NOTE: Checks whether QGIS + GDAL (4-gdal.bat) + ImageMagick (5-magick.bat) all completed for a tile.
+    ' Relies on '{Tile}_terrain_reduced_colors.png' being the LAST output of 5-magick.bat, plus
+    ' 'heightmap\{Tile}_slope.png' when TilesPerMap = 1 with offline HQheightmap.tif.
+    Private Function AreTileProcessedImagesReady(tileName As String) As Boolean
+        Try
+            Dim tileDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "image_exports", tileName)
+            Dim reducedPng As String = Path.Combine(tileDir, $"{tileName}_terrain_reduced_colors.png")
+            Dim heightPng As String = Path.Combine(tileDir, "heightmap", $"{tileName}.png")
+            If Not File.Exists(reducedPng) OrElse (New FileInfo(reducedPng)).Length = 0 Then Return False
+            If Not File.Exists(heightPng) OrElse (New FileInfo(heightPng)).Length = 0 Then Return False
+
+            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 AndAlso HasOfflineHqHeightmap() AndAlso IsTileWithinOfflineHqBounds(tileName) Then
+                Dim slopePng As String = Path.Combine(tileDir, "heightmap", $"{tileName}_slope.png")
+                If Not File.Exists(slopePng) OrElse (New FileInfo(slopePng)).Length = 0 Then Return False
+            End If
+
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Private Function GetQgisPythonBatPath() As String
+        If String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToQGIS) Then Return ""
+        Dim ltrBat As String = Path.Combine(ClassWorker.MyTilesSettings.PathToQGIS, "bin", "python-qgis-ltr.bat")
+        If File.Exists(ltrBat) Then Return ltrBat
+        Dim stdBat As String = Path.Combine(ClassWorker.MyTilesSettings.PathToQGIS, "bin", "python-qgis.bat")
+        If File.Exists(stdBat) Then Return stdBat
+        Return ""
+    End Function
+
+    Private Function AreTileGdalHeightmapsReady(tileName As String) As Boolean
+        Try
+            Dim hmDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "image_exports", tileName, "heightmap")
+            Dim expPng As String = Path.Combine(hmDir, $"{tileName}_exported.png")
+            If Not File.Exists(expPng) OrElse (New FileInfo(expPng)).Length = 0 Then Return False
+            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 AndAlso HasOfflineHqHeightmap() AndAlso IsTileWithinOfflineHqBounds(tileName) Then
+                Dim slpPng As String = Path.Combine(hmDir, $"{tileName}_slope.png")
+                If Not File.Exists(slpPng) OrElse (New FileInfo(slpPng)).Length = 0 Then Return False
+            End If
+            Return True
+        Catch
+            Return False
+        End Try
+    End Function
+
+    ' Reads HQheightmap.tif once per latitude band into RAM (/vsimem/) and slices all tiles in that band
+    ' without writing temporary .tif files to SSD or HDD.
+    Private Sub RunOfflineHqGdalBatchExport()
+        gdalBatchCompletedTiles.Clear()
+        If Not keepRunning Then Return
+        If Not HasOfflineHqHeightmap() Then Return
+        If ClassWorker.MyTilesSettings.reUseImageFiles Then Return
+
+        Dim pyBat As String = GetQgisPythonBatPath()
+        If String.IsNullOrEmpty(pyBat) Then Return
+
+        Dim tilesPerMap As Integer = CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16)
+        Dim blocksPerTile As Integer = CType(ClassWorker.MyWorldSettings.BlocksPerTile, Int16)
+        Dim scriptsDir As String = ClassWorker.MyTilesSettings.PathToScriptsFolder
+        Dim hqTifPath As String = Path.Combine(ClassWorker.MyTilesSettings.PathToQGISProjectHeightmapAddon, "TifFiles", "HQheightmap.tif")
+
+        Dim targetTiles As New List(Of Tuple(Of Generation, Double, Double, Double, Double))()
+        For Each t In MyGeneration
+            If t.TileName = "Convert pbf" OrElse t.TileName = "Combining" OrElse t.TileName = "Cleanup" OrElse t.TileName.Contains("x") Then
+                Continue For
+            End If
+            If Not IsTileWithinOfflineHqBounds(t.TileName) Then Continue For
+
+            If IsResuming AndAlso (AreTileProcessedImagesReady(t.TileName) OrElse AreTileGdalHeightmapsReady(t.TileName)) Then
+                gdalBatchCompletedTiles(t.TileName) = True
+                Continue For
+            End If
+
+            Dim latiDir = t.TileName.Substring(0, 1)
+            Dim latiNum As Integer = 0
+            Int32.TryParse(t.TileName.Substring(1, 2), latiNum)
+            Dim longDir = t.TileName.Substring(3, 1)
+            Dim longNum As Integer = 0
+            Int32.TryParse(t.TileName.Substring(4, 3), longNum)
+
+            Dim bS As Double = If(latiDir = "N", latiNum - tilesPerMap + 1, (-1 * latiNum) - tilesPerMap + 1)
+            Dim bN As Double = If(latiDir = "N", latiNum + 1, (-1 * latiNum) + 1)
+            Dim bW As Double = If(longDir = "E", longNum, -1 * longNum)
+            Dim bE As Double = bW + tilesPerMap
+            targetTiles.Add(Tuple.Create(t, bW, bN, bE, bS))
+        Next
+
+        If targetTiles.Count < 2 Then Return
+
+        Try
+            Dim batchDir As String = Path.Combine(scriptsDir, "batchfiles", "hq_gdal_batch")
+            Directory.CreateDirectory(batchDir)
+            Directory.CreateDirectory(Path.Combine(scriptsDir, "python"))
+            Directory.CreateDirectory(Path.Combine(scriptsDir, "logs"))
+
+            Dim inv = CultureInfo.InvariantCulture
+            Dim manifestPath As String = Path.Combine(scriptsDir, "python", "hq_gdal_manifest.txt")
+            Using mw As New StreamWriter(manifestPath, False, System.Text.Encoding.UTF8)
+                For Each item In targetTiles
+                    Dim tn As String = item.Item1.TileName
+                    Directory.CreateDirectory(Path.Combine(scriptsDir, "image_exports", tn, "heightmap"))
+                    mw.WriteLine($"{tn}|{item.Item2.ToString(inv)}|{item.Item3.ToString(inv)}|{item.Item4.ToString(inv)}|{item.Item5.ToString(inv)}")
+                    item.Item1.Comment = "Processing heightmap (RAM band batch)"
+                    LatestMessage = tn & ": " & item.Item1.Comment
+                Next
+            End Using
+
+            Dim pyPath As String = Path.Combine(scriptsDir, "python", "hq_gdal_batch.py")
+            Dim pyCode As String =
+                "import os, sys" & Environment.NewLine &
+                "from collections import defaultdict" & Environment.NewLine &
+                "from osgeo import gdal" & Environment.NewLine &
+                Environment.NewLine &
+                "gdal.UseExceptions()" & Environment.NewLine &
+                "gdal.SetConfigOption('GDAL_PAM_ENABLED', 'NO')" & Environment.NewLine &
+                "gdal.SetConfigOption('GDAL_NUM_THREADS', '1')" & Environment.NewLine &
+                Environment.NewLine &
+                "hq_path = sys.argv[1]" & Environment.NewLine &
+                "manifest_path = sys.argv[2]" & Environment.NewLine &
+                "exports_dir = sys.argv[3]" & Environment.NewLine &
+                "blocks = int(sys.argv[4])" & Environment.NewLine &
+                "make_slope = (int(sys.argv[5]) == 1)" & Environment.NewLine &
+                Environment.NewLine &
+                "bands = defaultdict(list)" & Environment.NewLine &
+                "with open(manifest_path, 'r', encoding='utf-8') as f:" & Environment.NewLine &
+                "    for line in f:" & Environment.NewLine &
+                "        line = line.strip()" & Environment.NewLine &
+                "        if not line: continue" & Environment.NewLine &
+                "        tn, w, n, e, s = line.split('|')" & Environment.NewLine &
+                "        bands[(float(n), float(s))].append((tn, float(w), float(n), float(e), float(s)))" & Environment.NewLine &
+                Environment.NewLine &
+                "ds = gdal.Open(hq_path, gdal.GA_ReadOnly)" & Environment.NewLine &
+                "gt = ds.GetGeoTransform()" & Environment.NewLine &
+                "srs_wkt = ds.GetProjection()" & Environment.NewLine &
+                "mem_drv = gdal.GetDriverByName('MEM')" & Environment.NewLine &
+                "raster_band = ds.GetRasterBand(1)" & Environment.NewLine &
+                Environment.NewLine &
+                "def geo_to_px(lon, lat):" & Environment.NewLine &
+                "    return int(round((lon - gt[0]) / gt[1])), int(round((lat - gt[3]) / gt[5]))" & Environment.NewLine &
+                Environment.NewLine &
+                "for (b_n, b_s), row_tiles in sorted(bands.items(), key=lambda kv: -kv[0][0]):" & Environment.NewLine &
+                "    row_tiles.sort(key=lambda t: t[1])" & Environment.NewLine &
+                "    chunks = []" & Environment.NewLine &
+                "    cur = []" & Environment.NewLine &
+                "    for t in row_tiles:" & Environment.NewLine &
+                "        if cur and (t[3] - cur[0][1]) > 60.0:" & Environment.NewLine &
+                "            chunks.append(cur)" & Environment.NewLine &
+                "            cur = [t]" & Environment.NewLine &
+                "        else:" & Environment.NewLine &
+                "            cur.append(t)" & Environment.NewLine &
+                "    if cur: chunks.append(cur)" & Environment.NewLine &
+                Environment.NewLine &
+                "    for chunk in chunks:" & Environment.NewLine &
+                "        min_w = min(t[1] for t in chunk)" & Environment.NewLine &
+                "        max_e = max(t[3] for t in chunk)" & Environment.NewLine &
+                "        x0, y0 = geo_to_px(min_w, b_n)" & Environment.NewLine &
+                "        x1, y1 = geo_to_px(max_e, b_s)" & Environment.NewLine &
+                "        x0 = max(0, x0); y0 = max(0, y0)" & Environment.NewLine &
+                "        x1 = min(ds.RasterXSize, x1); y1 = min(ds.RasterYSize, y1)" & Environment.NewLine &
+                "        bw, bh = x1 - x0, y1 - y0" & Environment.NewLine &
+                "        if bw <= 0 or bh <= 0: continue" & Environment.NewLine &
+                "        band_arr = raster_band.ReadAsArray(x0, y0, bw, bh)" & Environment.NewLine &
+                "        for tn, tw, tn_lat, te, ts_lat in chunk:" & Environment.NewLine &
+                "            tx0, ty0 = geo_to_px(tw, tn_lat)" & Environment.NewLine &
+                "            tx1, ty1 = geo_to_px(te, ts_lat)" & Environment.NewLine &
+                "            sx0 = max(0, tx0 - x0); sx1 = min(bw, tx1 - x0)" & Environment.NewLine &
+                "            sy0 = max(0, ty0 - y0); sy1 = min(bh, ty1 - y0)" & Environment.NewLine &
+                "            if sx1 <= sx0 or sy1 <= sy0: continue" & Environment.NewLine &
+                "            sub = band_arr[sy0:sy1, sx0:sx1]" & Environment.NewLine &
+                "            sh, sw = sub.shape" & Environment.NewLine &
+                "            tile_mem = mem_drv.Create('', sw, sh, 1, gdal.GDT_Int16)" & Environment.NewLine &
+                "            tile_mem.SetProjection(srs_wkt)" & Environment.NewLine &
+                "            tile_mem.SetGeoTransform((gt[0] + (x0 + sx0) * gt[1], gt[1], 0.0, gt[3] + (y0 + sy0) * gt[5], 0.0, gt[5]))" & Environment.NewLine &
+                "            tile_mem.GetRasterBand(1).WriteArray(sub)" & Environment.NewLine &
+                "            hm_dir = os.path.join(exports_dir, tn, 'heightmap')" & Environment.NewLine &
+                "            os.makedirs(hm_dir, exist_ok=True)" & Environment.NewLine &
+                "            out_exp = os.path.join(hm_dir, tn + '_exported.png')" & Environment.NewLine &
+                "            gdal.Translate(out_exp, tile_mem, format='PNG', outputType=gdal.GDT_UInt16, width=blocks, height=blocks, scaleParams=[[-1152, 8848, 0, 65535]], noData='none')" & Environment.NewLine &
+                "            if make_slope:" & Environment.NewLine &
+                "                vsi_slope = '/vsimem/' + tn + '_slope.tif'" & Environment.NewLine &
+                "                out_slp = os.path.join(hm_dir, tn + '_slope.png')" & Environment.NewLine &
+                "                gdal.DEMProcessing(vsi_slope, tile_mem, 'slope', scale=111120, computeEdges=True)" & Environment.NewLine &
+                "                gdal.Translate(out_slp, vsi_slope, format='PNG', outputType=gdal.GDT_UInt16, width=blocks, height=blocks, scaleParams=[[0, 90, 0, 65535]], noData='none')" & Environment.NewLine &
+                "                gdal.Unlink(vsi_slope)" & Environment.NewLine &
+                "            tile_mem = None" & Environment.NewLine &
+                "        band_arr = None" & Environment.NewLine &
+                "ds = None" & Environment.NewLine
+            File.WriteAllText(pyPath, pyCode, System.Text.Encoding.ASCII)
+
+            Dim batPath As String = Path.Combine(batchDir, "4-gdal-batch.bat")
+            Using bw As New StreamWriter(batPath, False, System.Text.Encoding.ASCII)
+                bw.WriteLine("set GDAL_NUM_THREADS=1")
+                bw.WriteLine("set GDAL_PAM_ENABLED=NO")
+                bw.WriteLine("set GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR")
+                bw.WriteLine($"call ""{pyBat}"" ""{pyPath}"" ""{hqTifPath}"" ""{manifestPath}"" ""{Path.Combine(scriptsDir, "image_exports")}"" {blocksPerTile} {tilesPerMap}")
+            End Using
+
+            Dim logBatPath As String = Path.Combine(batchDir, "4-log-gdal-batch.bat")
+            Using lbw As New StreamWriter(logBatPath, False, System.Text.Encoding.ASCII)
+                lbw.WriteLine($"CALL ""{batPath}"" >> ""{Path.Combine(scriptsDir, "logs", "log-general.txt")}"" 2>&1")
+            End Using
+
+            WriteLog($"Offline HQheightmap RAM Band Batch: extracting {targetTiles.Count} tiles by latitude band (0 SSD writes).")
+
+            Dim proc As New Process()
+            Dim psi As New ProcessStartInfo(logBatPath) With {
+                .WindowStyle = ProcessWindowStyle.Minimized
+            }
+            If ClassWorker.MyTilesSettings.cmdVisibility = False Then
+                psi.CreateNoWindow = True
+                psi.WindowStyle = ProcessWindowStyle.Hidden
+                psi.UseShellExecute = False
+            End If
+            proc.StartInfo = psi
+            processList.Add(proc)
+            proc.Start()
+            proc.WaitForExit()
+            processList.Remove(proc)
+            proc.Close()
+
+            For Each item In targetTiles
+                Dim t = item.Item1
+                If AreTileGdalHeightmapsReady(t.TileName) Then
+                    gdalBatchCompletedTiles(t.TileName) = True
+                    If t.GenerationProgress < 60 Then t.GenerationProgress = 60
+                    t.Comment = "Heightmap ready (RAM band batch)"
+                    WriteLog("Heightmap ready (RAM band batch)", t.TileName)
+                    LatestMessage = t.TileName & ": " & t.Comment
+                End If
+            Next
+        Catch ex As Exception
+            WriteLog($"RunOfflineHqGdalBatchExport error (falling back to per-tile GDAL): {ex.Message}")
+        End Try
+    End Sub
+
+    Private Sub RunImageMagickBatchPass()
+        If Not keepRunning Then Return
+        If ClassWorker.MyTilesSettings.reUseImageFiles Then Return
+
+        Dim readyTiles As New List(Of Generation)()
+        For Each t In MyGeneration
+            If t.TileName = "Convert pbf" OrElse t.TileName = "Combining" OrElse t.TileName = "Cleanup" OrElse t.TileName.Contains("x") Then
+                Continue For
+            End If
+            If AreTileProcessedImagesReady(t.TileName) Then Continue For
+            Dim qgisReady As Boolean = qgisBatchCompletedTiles.ContainsKey(t.TileName) OrElse (IsResuming AndAlso AreTileQgisImagesReady(t.TileName))
+            Dim gdalReady As Boolean = gdalBatchCompletedTiles.ContainsKey(t.TileName) OrElse AreTileGdalHeightmapsReady(t.TileName)
+            If qgisReady AndAlso gdalReady Then
+                readyTiles.Add(t)
+            End If
+        Next
+        If readyTiles.Count < 2 Then Return
+
+        WriteLog($"ImageMagick Batch Pass: processing {readyTiles.Count} ready tiles in parallel.")
+        Parallel.ForEach(readyTiles, myOptions,
+            Sub(Tile)
+                If Not keepRunning Then Return
+                Dim keepRunningLocal As Boolean = True
+                Dim p As New Process()
+                Dim psi As New ProcessStartInfo() With {
+                    .WindowStyle = ProcessWindowStyle.Minimized
+                }
+                If ClassWorker.MyTilesSettings.cmdVisibility = False Then
+                    psi.CreateNoWindow = True
+                    psi.WindowStyle = ProcessWindowStyle.Hidden
+                    psi.UseShellExecute = False
+                End If
+                WaitIfPaused(Tile)
+                If keepRunning AndAlso keepRunningLocal Then
+                    ImageMagickBatchExport(Tile.TileName)
+                    ImageMagickGeneration(Tile, keepRunningLocal, p, psi)
+                End If
+            End Sub)
+    End Sub
+
+    Private Sub RunWorldPainterBatchExport()
+        wpBatchCompletedTiles.Clear()
+        If Not keepRunning Then Return
+
+        Dim scriptsDir As String = ClassWorker.MyTilesSettings.PathToScriptsFolder
+        Dim targetTiles As New List(Of Generation)()
+        For Each t In MyGeneration
+            If t.TileName = "Convert pbf" OrElse t.TileName = "Combining" OrElse t.TileName = "Cleanup" OrElse t.TileName.Contains("x") Then
+                Continue For
+            End If
+            Dim folderName As String = If(ClassWorker.MySelection.SpawnTile = t.TileName, ClassWorker.MyWorldSettings.WorldName, t.TileName)
+            Dim levelDat As String = Path.Combine(scriptsDir, "wpscript", "exports", folderName, "level.dat")
+            If IsResuming AndAlso File.Exists(levelDat) Then
+                wpBatchCompletedTiles(t.TileName) = True
+                t.GenerationProgress = 90
+                Continue For
+            End If
+            Dim reducedPng As String = Path.Combine(scriptsDir, "image_exports", t.TileName, $"{t.TileName}_terrain_reduced_colors.png")
+            If File.Exists(reducedPng) AndAlso (New FileInfo(reducedPng)).Length > 0 Then
+                targetTiles.Add(t)
+            End If
+        Next
+        If targetTiles.Count < 2 Then Return
+
+        Dim mapVersionShort As String = "1-19"
+        Select Case ClassWorker.MyWorldSettings.MapVersion
+            Case "1.12" : mapVersionShort = "1-12"
+            Case "1.16" : mapVersionShort = "1-16"
+            Case "1.17" : mapVersionShort = "1-17"
+            Case "1.18" : mapVersionShort = "1-18"
+            Case "1.19" : mapVersionShort = "1-19"
+            Case "1.20" : mapVersionShort = "1-20"
+        End Select
+
+        Dim newBiomeSource As String = If(ClassWorker.MyWorldSettings.biomeSource = "Terrestrial Ecoregions (WWF)", "ecoregions", "koeppen")
+
+        ' Group into chunks of up to 20 tiles per JVM so templates (.layer/.terrain/.world) load once per chunk
+        Const chunkSize As Integer = 20
+        Dim chunks As New List(Of List(Of Generation))()
+        Dim maxWorkers As Integer = If(ClassWorker.MyTilesSettings.ParallelWorldPainterGenerations, Math.Max(1, myOptions.MaxDegreeOfParallelism), 1)
+        If targetTiles.Count <= chunkSize * maxWorkers Then
+            Dim workerCount As Integer = Math.Max(1, Math.Min(maxWorkers, targetTiles.Count))
+            For w As Integer = 0 To workerCount - 1
+                chunks.Add(New List(Of Generation)())
+            Next
+            For i As Integer = 0 To targetTiles.Count - 1
+                chunks(i Mod workerCount).Add(targetTiles(i))
+            Next
+        Else
+            For i As Integer = 0 To targetTiles.Count - 1 Step chunkSize
+                Dim count As Integer = Math.Min(chunkSize, targetTiles.Count - i)
+                chunks.Add(targetTiles.GetRange(i, count))
+            Next
+        End If
+
+        WriteLog($"WorldPainter Batch Mode: exporting {targetTiles.Count} tiles across {chunks.Count} batch chunk(s) (max {maxWorkers} parallel JVM(s)).")
+
+        Directory.CreateDirectory(Path.Combine(scriptsDir, "wpscript", "backups"))
+        Directory.CreateDirectory(Path.Combine(scriptsDir, "wpscript", "exports"))
+        Directory.CreateDirectory(Path.Combine(scriptsDir, "wpscript", "worldpainter_files"))
+
+        Dim wpOpts As New ParallelOptions() With {
+            .MaxDegreeOfParallelism = Math.Max(1, Math.Min(maxWorkers, chunks.Count)),
+            .CancellationToken = cts.Token
+        }
+
+        Parallel.For(0, chunks.Count, wpOpts,
+            Sub(chunkIdx)
+                Dim chunk = chunks(chunkIdx)
+                If chunk.Count = 0 OrElse Not keepRunning Then Return
+
+                Dim batchTag As String = $"wp_batch_{chunkIdx}"
+                Dim batchDir As String = Path.Combine(scriptsDir, "batchfiles", batchTag)
+                Directory.CreateDirectory(batchDir)
+
+                Dim manifestPath As String = Path.Combine(batchDir, "manifest.txt")
+                Using mw As New StreamWriter(manifestPath, False, System.Text.Encoding.ASCII)
+                    For Each t In chunk
+                        Dim tn As String = t.TileName
+                        Dim latiDir = tn.Substring(0, 1)
+                        Dim latiNum As Integer = 0
+                        Int32.TryParse(tn.Substring(1, 2), latiNum)
+                        Dim longDir = tn.Substring(3, 1)
+                        Dim longNum As Integer = 0
+                        Int32.TryParse(tn.Substring(4, 3), longNum)
+                        Dim exportName As String = If(tn = ClassWorker.MySelection.SpawnTile, ClassWorker.MyWorldSettings.WorldName, tn)
+
+                        If tn = ClassWorker.MySelection.SpawnTile Then
+                            Try
+                                Dim src1 = Path.Combine(scriptsDir, "image_exports", tn, $"{tn}.png")
+                                Dim dst1 = Path.Combine(scriptsDir, "image_exports", tn, $"{exportName}.png")
+                                If File.Exists(src1) Then File.Copy(src1, dst1, True)
+                                Dim src2 = Path.Combine(scriptsDir, "image_exports", tn, "heightmap", $"{tn}.png")
+                                Dim dst2 = Path.Combine(scriptsDir, "image_exports", tn, "heightmap", $"{exportName}.png")
+                                If File.Exists(src2) Then File.Copy(src2, dst2, True)
+                            Catch ex As Exception
+                                WriteLog($"SpawnTile copy error in WP batch: {ex.Message}", tn)
+                            End Try
+                        End If
+
+                        mw.WriteLine($"{latiDir}|{latiNum}|{longDir}|{longNum}|{exportName}|{tn}")
+                        t.Comment = $"Creating world With WorldPainter (batch {chunkIdx + 1})"
+                        LatestMessage = tn & ": " & t.Comment
+                    Next
+                End Using
+
+                Dim batPath As String = Path.Combine(batchDir, "6-wpscript-batch.bat")
+                Using bw As New StreamWriter(batPath, False, System.Text.Encoding.ASCII)
+                    WriteTilesVariablesToBatch(bw, chunk(0).TileName)
+                    bw.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{scriptsDir.Replace("\", "/")}/"" N 0 E 0 {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {mapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} placeholder {newBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles} ""{manifestPath.Replace("\", "/")}""")
+                End Using
+
+                Dim logBatPath As String = Path.Combine(batchDir, "6-log-wpscript-batch.bat")
+                Using lbw As New StreamWriter(logBatPath, False, System.Text.Encoding.ASCII)
+                    lbw.WriteLine($"set PathToScriptsFolder={scriptsDir}")
+                    lbw.WriteLine($"CALL ""{batPath}"" >> ""{Path.Combine(scriptsDir, "logs", $"log-{batchTag}.txt")}"" 2>&1")
+                End Using
+
+                Dim proc As New Process()
+                Dim psi As New ProcessStartInfo(logBatPath) With {
+                    .WindowStyle = ProcessWindowStyle.Minimized
+                }
+                If ClassWorker.MyTilesSettings.cmdVisibility = False Then
+                    psi.CreateNoWindow = True
+                    psi.WindowStyle = ProcessWindowStyle.Hidden
+                    psi.UseShellExecute = False
+                End If
+                proc.StartInfo = psi
+                processList.Add(proc)
+                proc.Start()
+                proc.WaitForExit()
+                processList.Remove(proc)
+                proc.Close()
+
+                For Each t In chunk
+                    Dim folderName As String = If(ClassWorker.MySelection.SpawnTile = t.TileName, ClassWorker.MyWorldSettings.WorldName, t.TileName)
+                    Dim levelDat As String = Path.Combine(scriptsDir, "wpscript", "exports", folderName, "level.dat")
+                    If File.Exists(levelDat) Then
+                        wpBatchCompletedTiles(t.TileName) = True
+                        t.GenerationProgress = 90
+                        t.Comment = "WorldPainter batch complete"
+                        WriteLog("WorldPainter batch complete", t.TileName)
+                        LatestMessage = t.TileName & ": " & t.Comment
+                    End If
+                Next
+            End Sub)
+    End Sub
+
     Private Sub RunFullEarthQgisBatchExport()
         qgisBatchCompletedTiles.Clear()
         If Not keepRunning Then Return
@@ -390,6 +976,21 @@ Public Class GenerationWorker
         Dim targetTiles As New List(Of Generation)()
         For Each t In MyGeneration
             If t.TileName <> "Convert pbf" AndAlso t.TileName <> "Combining" AndAlso t.TileName <> "Cleanup" AndAlso Not t.TileName.Contains("x") Then
+                If IsResuming Then
+                    If AreTileProcessedImagesReady(t.TileName) Then
+                        qgisBatchCompletedTiles(t.TileName) = True
+                        t.GenerationProgress = 75
+                        t.Comment = "Resumed (images ready)"
+                        WriteLog("Resuming: reusing processed QGIS/GDAL/ImageMagick images", t.TileName)
+                        Continue For
+                    ElseIf AreTileQgisImagesReady(t.TileName) Then
+                        qgisBatchCompletedTiles(t.TileName) = True
+                        t.GenerationProgress = 40
+                        t.Comment = "Resumed (QGIS images ready)"
+                        WriteLog("Resuming: reusing existing QGIS images", t.TileName)
+                        Continue For
+                    End If
+                End If
                 targetTiles.Add(t)
             End If
         Next
@@ -570,15 +1171,16 @@ Public Class GenerationWorker
             For Each tn In tileNames
                 bat.WriteLine($"if Not exist ""%PathToScriptsFolder%\image_exports\{tn}\heightmap"" mkdir ""%PathToScriptsFolder%\image_exports\{tn}\heightmap""")
             Next
-            bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISProject%\MinecraftEarthTiles.qgz"" --code ""{scriptsDir}\python\{batchTag}.py""")
+            bat.WriteLine($"if Not exist ""%PathToQGISProject%\qgis_profile"" mkdir ""%PathToQGISProject%\qgis_profile""")
+            bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISProject%\MinecraftEarthTiles.qgz"" --code ""{scriptsDir}\python\{batchTag}.py""")
             If ClassWorker.MyWorldSettings.bathymetry Then
-                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISBathymetry%\MinecraftEarthTiles_Bathymetry.qgz"" --code ""{scriptsDir}\python\{batchTag}_bathymetry.py""")
+                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISBathymetry%\MinecraftEarthTiles_Bathymetry.qgz"" --code ""{scriptsDir}\python\{batchTag}_bathymetry.py""")
             End If
             If ClassWorker.MyWorldSettings.TerrainSource = "High Quality Offline Terrain (Addon)" Then
-                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISTerrain%\MinecraftEarthTiles_Terrain.qgz"" --code ""{scriptsDir}\python\{batchTag}_terrain.py""")
+                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISTerrain%\MinecraftEarthTiles_Terrain.qgz"" --code ""{scriptsDir}\python\{batchTag}_terrain.py""")
             End If
             If ClassWorker.MyWorldSettings.offlineHeightmap Then
-                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISHeightmap%\MinecraftEarthTiles_Heightmap.qgz"" --code ""{scriptsDir}\python\{batchTag}_heightmap.py""")
+                bat.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISHeightmap%\MinecraftEarthTiles_Heightmap.qgz"" --code ""{scriptsDir}\python\{batchTag}_heightmap.py""")
             End If
         End Using
     End Sub
@@ -880,6 +1482,7 @@ Public Class GenerationWorker
         If ClassWorker.MySelection.TilesList.Count = 0 Then
             Throw New Exception($"No Tiles selected.")
         End If
+        maxTiles = Math.Max(1, (ClassWorker.MySelection.TilesList.Count + 3) - ClassWorker.MySelection.VoidTiles)
         MyGeneration = New List(Of Generation)
         MyGeneration.Add(New Generation("Convert pbf"))
         For Each Tile In ClassWorker.MySelection.TilesList
@@ -887,6 +1490,39 @@ Public Class GenerationWorker
         Next
         MyGeneration.Add(New Generation("Combining"))
         MyGeneration.Add(New Generation("Cleanup"))
+    End Sub
+
+    Private Sub InitPendingSelectionState(mode As String)
+        SyncLock stateSaveLock
+            pendingSelection = New Selection() With {
+                .SpawnTile = ClassWorker.MySelection.SpawnTile,
+                .VoidTiles = ClassWorker.MySelection.VoidTiles,
+                .TilesList = New List(Of String)(ClassWorker.MySelection.TilesList),
+                .FullTileList = New List(Of String)(ClassWorker.MySelection.FullTileList)
+            }
+            Dim pendingCount As Integer = Math.Max(0, pendingSelection.TilesList.Count - pendingSelection.VoidTiles)
+            Dim totalToRecord As Integer = pendingCount
+            If IsResuming Then
+                Dim prevRem As Integer = 0
+                Dim prevTotal As Integer = 0
+                Dim prevWorld As String = ""
+                Dim prevMode As String = ""
+                ClassWorker.GetUnfinishedGenerationInfo(prevRem, prevTotal, prevWorld, prevMode)
+                If prevTotal > totalToRecord Then
+                    totalToRecord = prevTotal
+                End If
+            End If
+            ClassWorker.SaveUnfinishedState(mode, totalToRecord, pendingSelection)
+        End SyncLock
+    End Sub
+
+    Private Sub MarkTileCompletedInState(tileName As String)
+        SyncLock stateSaveLock
+            If pendingSelection IsNot Nothing AndAlso pendingSelection.TilesList IsNot Nothing Then
+                pendingSelection.TilesList.Remove(tileName)
+            End If
+            SaveCurrentState()
+        End SyncLock
     End Sub
 
     Public Sub CombineOnly_Generation()
@@ -1021,13 +1657,13 @@ Public Class GenerationWorker
                         Try
                             If keepRunning And keepRunningLocal Then
                                 CleanupBatchExport(Tile.TileName)
-                                CleanupGeneration(Tile, currentProcess, currentProcessInfo)
-                                ClassWorker.MySelection.TilesList.Remove(Tile.TileName)
+                                CleanupGeneration(Tile, currentParallelProcess, currentParallelProcessInfo)
                             End If
 
                             If keepRunning And keepRunningLocal Then
-                                tilesReady += 1
-                                SaveCurrentState()
+                                SyncLock stateSaveLock
+                                    tilesReady += 1
+                                End SyncLock
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -1080,6 +1716,7 @@ Public Class GenerationWorker
         WriteLog("Starting OSM only generation.")
 
         keepRunning = True
+        InitPendingSelectionState("OsmOnly")
 
         Dim currentProcess As New Process
         Dim currentProcessInfo As New ProcessStartInfo
@@ -1265,8 +1902,10 @@ Public Class GenerationWorker
                                 End If
 
                                 If keepRunning And keepRunningLocal Then
-                                    tilesReady += 1
-                                    SaveCurrentState()
+                                    SyncLock stateSaveLock
+                                        tilesReady += 1
+                                    End SyncLock
+                                    MarkTileCompletedInState(Tile.TileName)
                                     Tile.GenerationProgress = 100
                                     CalculateDuration()
                                     Tile.Comment = "Finished"
@@ -1340,6 +1979,7 @@ Public Class GenerationWorker
         WriteLog("Starting Images only generation.")
 
         keepRunning = True
+        InitPendingSelectionState("ImagesOnly")
 
         Dim currentProcess As New Process
         Dim currentProcessInfo As New ProcessStartInfo
@@ -1366,6 +2006,9 @@ Public Class GenerationWorker
         End If
 
         RunFullEarthQgisBatchExport()
+        RunOfflineHqGdalBatchExport()
+        RunImageMagickBatchPass()
+        RunWorldPainterBatchExport()
 
         Parallel.ForEach(MyGeneration.AsParallel().AsOrdered(),
             myOptions,
@@ -1437,6 +2080,25 @@ Public Class GenerationWorker
                                 Return
                             End If
 
+                            If IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
+                                SyncLock stateSaveLock
+                                    tilesReady += 1
+                                End SyncLock
+                                MarkTileCompletedInState(Tile.TileName)
+                                Tile.GenerationProgress = 100
+                                CalculateDuration()
+                                Tile.Comment = "Finished"
+                                WriteLog("Resuming: processed images already complete", Tile.TileName)
+                                LatestMessage = Tile.TileName & ": " & Tile.Comment
+                                Return
+                            End If
+
+                            If IsResuming AndAlso Not qgisBatchCompletedTiles.ContainsKey(Tile.TileName) AndAlso AreTileQgisImagesReady(Tile.TileName) Then
+                                qgisBatchCompletedTiles(Tile.TileName) = True
+                                Tile.GenerationProgress = 40
+                                WriteLog("Resuming: reusing existing QGIS images", Tile.TileName)
+                            End If
+
                             If Not qgisBatchCompletedTiles.ContainsKey(Tile.TileName) Then
                                 Dim qgisSlotImg As Integer = -1
                                 If AcquireQgisSlot(Tile, qgisSlotImg) Then
@@ -1457,7 +2119,7 @@ Public Class GenerationWorker
                                 Threading.Thread.Sleep(10000)
                             End While
 
-                            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 Then
+                            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 AndAlso Not HasOfflineHqHeightmap() Then
 
                                 While pause = True
                                     Tile.Comment = "Pause"
@@ -1480,9 +2142,26 @@ Public Class GenerationWorker
                                 Threading.Thread.Sleep(10000)
                             End While
 
-                            If keepRunning And keepRunningLocal Then
-                                GdalBatchExport(Tile.TileName)
-                                GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                            If keepRunning And keepRunningLocal AndAlso Not gdalBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                If IsResuming AndAlso AreTileGdalHeightmapsReady(Tile.TileName) Then
+                                    Tile.GenerationProgress = 60
+                                    WriteLog("Resuming: reusing existing GDAL heightmap", Tile.TileName)
+                                Else
+                                    GdalBatchExport(Tile.TileName)
+                                    If HasOfflineHqHeightmap() Then
+                                        If AcquireSemaphoreWithWait(gdalHqSemaphore, Tile, "Waiting for heightmap disk read") Then
+                                            Try
+                                                If keepRunning And keepRunningLocal Then
+                                                    GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                                                End If
+                                            Finally
+                                                gdalHqSemaphore.Release()
+                                            End Try
+                                        End If
+                                    Else
+                                        GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                                    End If
+                                End If
                             End If
 
                             While pause = True
@@ -1509,8 +2188,10 @@ Public Class GenerationWorker
                             End If
 
                             If keepRunning And keepRunningLocal Then
-                                tilesReady += 1
-                                SaveCurrentState()
+                                SyncLock stateSaveLock
+                                    tilesReady += 1
+                                End SyncLock
+                                MarkTileCompletedInState(Tile.TileName)
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -1575,6 +2256,7 @@ Public Class GenerationWorker
         WriteLog("Starting WorldPainter only generation.")
 
         keepRunning = True
+        InitPendingSelectionState("WorldPainterOnly")
 
         Dim currentProcess As New Process
         Dim currentProcessInfo As New ProcessStartInfo
@@ -1599,6 +2281,8 @@ Public Class GenerationWorker
                 End If
             Next
         End If
+
+        RunWorldPainterBatchExport()
 
         Parallel.ForEach(MyGeneration.AsParallel().AsOrdered(),
             myOptions,
@@ -1637,7 +2321,7 @@ Public Class GenerationWorker
                             Threading.Thread.Sleep(timer)
 
                             If keepRunning And keepRunningLocal Then
-                                SaveCurrentState()
+                                MarkTileCompletedInState(Tile.TileName)
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -1689,7 +2373,12 @@ Public Class GenerationWorker
                             End If
 
                             If keepRunning And keepRunningLocal Then
-                                If AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
+                                If wpBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                    Tile.GenerationProgress = 90
+                                ElseIf IsResuming AndAlso File.Exists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                    Tile.GenerationProgress = 90
+                                    WriteLog("Resuming: reusing existing WorldPainter export", Tile.TileName)
+                                ElseIf AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
                                     Try
                                         WpScriptBatchExport(Tile.TileName, False)
                                         WpScriptGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
@@ -1745,8 +2434,10 @@ Public Class GenerationWorker
                             End If
 
                             If keepRunning And keepRunningLocal Then
-                                tilesReady += 1
-                                SaveCurrentState()
+                                SyncLock stateSaveLock
+                                    tilesReady += 1
+                                End SyncLock
+                                MarkTileCompletedInState(Tile.TileName)
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -1800,9 +2491,10 @@ Public Class GenerationWorker
 
     Public Sub Tile_Generation()
 
-        WriteLog("Starting Complete Generation.")
+        WriteLog(If(IsResuming, "Resuming Complete Generation.", "Starting Complete Generation."))
 
         keepRunning = True
+        InitPendingSelectionState("Complete")
 
         Dim currentProcess As New Process
         Dim currentProcessInfo As New ProcessStartInfo
@@ -1831,6 +2523,9 @@ Public Class GenerationWorker
         End If
 
         RunFullEarthQgisBatchExport()
+        RunOfflineHqGdalBatchExport()
+        RunImageMagickBatchPass()
+        RunWorldPainterBatchExport()
 
         Parallel.ForEach(MyGeneration.AsParallel().AsOrdered(),
             myOptions,
@@ -1869,7 +2564,7 @@ Public Class GenerationWorker
                             Threading.Thread.Sleep(timer)
 
                             If keepRunning And keepRunningLocal Then
-                                SaveCurrentState()
+                                MarkTileCompletedInState(Tile.TileName)
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -1921,7 +2616,22 @@ Public Class GenerationWorker
                                 End If
 
                                 If ClassWorker.MyTilesSettings.reUseOsmFiles = False And ClassWorker.MyTilesSettings.reUseImageFiles = False Then
+                                    Dim skipTileOsm As Boolean = False
+                                    If IsResuming Then
+                                        Dim osmReadyCheck As Boolean = True
+                                        For Each myFile In reUseFilesList
+                                            If Not File.Exists(myFile) Then
+                                                osmReadyCheck = False
+                                                Exit For
+                                            End If
+                                        Next
+                                        If osmReadyCheck AndAlso File.Exists($"{ClassWorker.MyTilesSettings.PathToTempOSM}\osm\{Tile.TileName}\water.shp") Then
+                                            skipTileOsm = True
+                                            WriteLog("Resuming: reusing existing OSM/repaired files", Tile.TileName)
+                                        End If
+                                    End If
 
+                                    If Not skipTileOsm Then
                                     If ClassWorker.MyWorldSettings.geofabrik = False Then
                                         currentParallelProcessInfo.CreateNoWindow = False
                                         currentParallelProcessInfo.WindowStyle = ProcessWindowStyle.Minimized
@@ -1972,6 +2682,7 @@ Public Class GenerationWorker
                                             End If
                                         End If
                                     End If
+                                    End If ' Not skipTileOsm
 
                                     If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\osm\{Tile.TileName}\beach.dbf") Then
                                         Try
@@ -2048,7 +2759,18 @@ Public Class GenerationWorker
                                 End If
                             End If
 
-                            If (ClassWorker.MyTilesSettings.reUseImageFiles = False) Then
+                            ' NOTE: Full image-stage resume checkpoint relies on AreTileProcessedImagesReady()
+                            ' ('{Tile}_terrain_reduced_colors.png' as last output of 5-magick.bat + offline HQ slope check).
+                            ' Granular QGIS-only resume relies on AreTileQgisImagesReady() so tiles whose QGIS PNGs are
+                            ' already exported skip QGIS and proceed directly to GDAL (4-gdal.bat) + ImageMagick (5-magick.bat).
+                            Dim skipTileImages As Boolean = False
+                            If IsResuming AndAlso AreTileProcessedImagesReady(Tile.TileName) Then
+                                skipTileImages = True
+                                Tile.GenerationProgress = 75
+                                WriteLog("Resuming: reusing existing exported images", Tile.TileName)
+                            End If
+
+                            If (ClassWorker.MyTilesSettings.reUseImageFiles = False) AndAlso Not skipTileImages Then
 
                                 Dim filesList As New List(Of String)
                                 If ClassWorker.MyWorldSettings.generateFullEarth Then
@@ -2083,24 +2805,30 @@ Public Class GenerationWorker
                                      }
                                 End If
 
-                                Dim missingOSM As Integer = 0
-                                For Each myFile In filesList
-                                    If keepRunning And keepRunningLocal And Not My.Computer.FileSystem.FileExists($"{myFile}") Then
-                                        missingOSM += 1
-                                    End If
-                                Next
-                                If missingOSM > 1 Then
-                                    Tile.Comment = $"Error {missingOSM} osm files missing"
-                                    WriteLog(Tile.Comment, Tile.TileName)
-                                    LatestMessage = Tile.TileName & ": " & Tile.Comment
-                                    If Not ClassWorker.MyTilesSettings.continueGeneration Then
-                                        keepRunning = False
-                                    End If
-                                    keepRunningLocal = False
-                                    Return
+                                If IsResuming AndAlso Not qgisBatchCompletedTiles.ContainsKey(Tile.TileName) AndAlso AreTileQgisImagesReady(Tile.TileName) Then
+                                    qgisBatchCompletedTiles(Tile.TileName) = True
+                                    Tile.GenerationProgress = 40
+                                    WriteLog("Resuming: reusing existing QGIS images", Tile.TileName)
                                 End If
 
                                 If Not qgisBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                    Dim missingOSM As Integer = 0
+                                    For Each myFile In filesList
+                                        If keepRunning And keepRunningLocal And Not My.Computer.FileSystem.FileExists($"{myFile}") Then
+                                            missingOSM += 1
+                                        End If
+                                    Next
+                                    If missingOSM > 1 Then
+                                        Tile.Comment = $"Error {missingOSM} osm files missing"
+                                        WriteLog(Tile.Comment, Tile.TileName)
+                                        LatestMessage = Tile.TileName & ": " & Tile.Comment
+                                        If Not ClassWorker.MyTilesSettings.continueGeneration Then
+                                            keepRunning = False
+                                        End If
+                                        keepRunningLocal = False
+                                        Return
+                                    End If
+
                                     Dim qgisSlotTile As Integer = -1
                                     If AcquireQgisSlot(Tile, qgisSlotTile) Then
                                         Try
@@ -2120,7 +2848,7 @@ Public Class GenerationWorker
                                     Threading.Thread.Sleep(10000)
                                 End While
 
-                                If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 Then
+                                If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 AndAlso Not HasOfflineHqHeightmap() Then
 
                                     While pause = True
                                         Tile.Comment = "Pause"
@@ -2143,9 +2871,26 @@ Public Class GenerationWorker
                                     Threading.Thread.Sleep(10000)
                                 End While
 
-                                If keepRunning And keepRunningLocal Then
-                                    GdalBatchExport(Tile.TileName)
-                                    GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                                If keepRunning And keepRunningLocal AndAlso Not gdalBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                    If IsResuming AndAlso AreTileGdalHeightmapsReady(Tile.TileName) Then
+                                        Tile.GenerationProgress = 60
+                                        WriteLog("Resuming: reusing existing GDAL heightmap", Tile.TileName)
+                                    Else
+                                        GdalBatchExport(Tile.TileName)
+                                        If HasOfflineHqHeightmap() Then
+                                            If AcquireSemaphoreWithWait(gdalHqSemaphore, Tile, "Waiting for heightmap disk read") Then
+                                                Try
+                                                    If keepRunning And keepRunningLocal Then
+                                                        GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                                                    End If
+                                                Finally
+                                                    gdalHqSemaphore.Release()
+                                                End Try
+                                            End If
+                                        Else
+                                            GdalGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
+                                        End If
+                                    End If
                                 End If
 
                                 If keepRunning And keepRunningLocal And Not My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\image_exports\{Tile.TileName}\heightmap\{Tile.TileName}_exported.png") Then
@@ -2206,7 +2951,12 @@ Public Class GenerationWorker
                             End If
 
                             If keepRunning And keepRunningLocal Then
-                                If AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
+                                If wpBatchCompletedTiles.ContainsKey(Tile.TileName) Then
+                                    Tile.GenerationProgress = 90
+                                ElseIf IsResuming AndAlso File.Exists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\wpscript\exports\{Foldername}\level.dat") Then
+                                    Tile.GenerationProgress = 90
+                                    WriteLog("Resuming: reusing existing WorldPainter export", Tile.TileName)
+                                ElseIf AcquireSemaphoreWithWait(worldPainterSemaphore, Tile, "Waiting for WorldPainter") Then
                                     Try
                                         WpScriptBatchExport(Tile.TileName, False)
                                         WpScriptGeneration(Tile, keepRunningLocal, currentParallelProcess, currentParallelProcessInfo)
@@ -2265,16 +3015,13 @@ Public Class GenerationWorker
                                 CleanupBatchExport(Tile.TileName)
                                 CleanupGeneration(Tile, currentParallelProcess, currentParallelProcessInfo)
                                 RefreshPreview = Tile.TileName
-                                SyncLock stateSaveLock
-                                    ClassWorker.MySelection.TilesList.Remove(Tile.TileName)
-                                End SyncLock
                             End If
 
                             If keepRunning And keepRunningLocal Then
                                 SyncLock stateSaveLock
                                     tilesReady += 1
-                                    SaveCurrentState()
                                 End SyncLock
+                                MarkTileCompletedInState(Tile.TileName)
                                 Tile.GenerationProgress = 100
                                 CalculateDuration()
                                 Tile.Comment = "Finished"
@@ -2330,7 +3077,7 @@ Public Class GenerationWorker
     End Sub
 
     Private Sub SaveCurrentState()
-        CustomXmlSerialiser.SaveXML($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}/selection-left.xml", ClassWorker.MySelection)
+        ClassWorker.SaveUnfinishedState(customSelection:=pendingSelection)
     End Sub
 
 
@@ -2396,7 +3143,7 @@ Public Class GenerationWorker
 
         If keepRunning Then
 
-            If ClassWorker.MyTilesSettings.reUseOsmFiles = True Or ClassWorker.MyTilesSettings.reUseImageFiles = True Then
+            If ClassWorker.MyTilesSettings.reUseOsmFiles = True Or ClassWorker.MyTilesSettings.reUseImageFiles = True Or (IsResuming AndAlso (FilteredOsmExists() OrElse (ClassWorker.MyWorldSettings.generateFullEarth AndAlso IsFullEarthOsmAllReady()))) Then
 
                 Tile.GenerationProgress = 100
                 tilesReady += 1
@@ -2523,10 +3270,6 @@ Public Class GenerationWorker
 
         If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\batchfiles\{Tile.TileName}\2-1-log-qgis.bat") Then
 
-            If System.IO.File.Exists($"{Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)}\QGIS\QGIS3\profiles\Default\qgis.db") Then
-                System.IO.File.Delete($"{Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)}\QGIS\QGIS3\profiles\Default\qgis.db")
-            End If
-
             Tile.Comment = "Repairing OSM With QGIS"
             WriteLog(Tile.Comment, Tile.TileName)
             LatestMessage = Tile.TileName & ": " & Tile.Comment
@@ -2561,13 +3304,6 @@ Public Class GenerationWorker
     End Sub
 
     Public Sub QgisGeneration(ByRef Tile As Generation, ByRef keepRunningLocal As Boolean, ByRef currentParallelProcess As Process, ByRef currentParallelProcessInfo As ProcessStartInfo, Optional workerSlot As Integer = -1)
-        Try
-            Dim qgisDb = $"{Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)}\QGIS\QGIS3\profiles\Default\qgis.db"
-            If System.IO.File.Exists(qgisDb) Then
-                System.IO.File.Delete(qgisDb)
-            End If
-        Catch
-        End Try
 
         If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\batchfiles\{Tile.TileName}\2-2-log-qgis.bat") Then
 
@@ -2782,6 +3518,54 @@ Public Class GenerationWorker
         End If
     End Sub
 
+    Private Function IsWorldRegionSpanTooLargeForMinutor(worldDir As String, ByRef spanDesc As String) As Boolean
+        spanDesc = ""
+        Try
+            Dim regionDir As String = Path.Combine(worldDir, "region")
+            If Not Directory.Exists(regionDir) Then Return False
+            Dim minRx As Integer = Integer.MaxValue
+            Dim maxRx As Integer = Integer.MinValue
+            Dim minRz As Integer = Integer.MaxValue
+            Dim maxRz As Integer = Integer.MinValue
+            Dim count As Integer = 0
+            For Each mcaFile In Directory.GetFiles(regionDir, "r.*.*.mca")
+                Dim parts = Path.GetFileNameWithoutExtension(mcaFile).Split("."c)
+                If parts.Length = 3 Then
+                    Dim rx As Integer, rz As Integer
+                    If Integer.TryParse(parts(1), rx) AndAlso Integer.TryParse(parts(2), rz) Then
+                        If rx < minRx Then minRx = rx
+                        If rx > maxRx Then maxRx = rx
+                        If rz < minRz Then minRz = rz
+                        If rz > maxRz Then maxRz = rz
+                        count += 1
+                    End If
+                End If
+            Next
+            If count = 0 Then Return False
+            Dim widthBlocks As Long = (CLng(maxRx) - CLng(minRx) + 1L) * 512L
+            Dim heightBlocks As Long = (CLng(maxRz) - CLng(minRz) + 1L) * 512L
+            spanDesc = $"{widthBlocks}x{heightBlocks}"
+            ' 32-bit Minutor runs out of address space / hangs on sparse or huge > ~8192x8192 block canvases
+            Return (widthBlocks * heightBlocks) > 67108864L
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Private Sub KillProcessTreeSafe(pid As Integer)
+        Try
+            Dim psi As New ProcessStartInfo("taskkill.exe", $"/T /F /PID {pid}") With {
+                .CreateNoWindow = True,
+                .WindowStyle = ProcessWindowStyle.Hidden,
+                .UseShellExecute = False
+            }
+            Using p As Process = Process.Start(psi)
+                p.WaitForExit(5000)
+            End Using
+        Catch
+        End Try
+    End Sub
+
     Public Sub MinutorGeneration(ByRef Tile As Generation, ByRef keepRunningLocal As Boolean, ByRef currentParallelProcess As Process, ByRef currentParallelProcessInfo As ProcessStartInfo)
 
         If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\batchfiles\{Tile.TileName}\6-1-log-minutors.bat") Then
@@ -2791,7 +3575,10 @@ Public Class GenerationWorker
             currentParallelProcessInfo.FileName = ClassWorker.MyTilesSettings.PathToScriptsFolder & "\batchfiles\" & Tile.TileName & "\6-1-log-minutors.bat"
             currentParallelProcess = Process.Start(currentParallelProcessInfo)
             processList.Add(currentParallelProcess)
-            currentParallelProcess.WaitForExit()
+            If Not currentParallelProcess.WaitForExit(60000) Then
+                KillProcessTreeSafe(currentParallelProcess.Id)
+                WriteLog("Minutor preview timed out after 60s — skipping tile preview.", Tile.TileName)
+            End If
             processList.Remove(currentParallelProcess)
             currentParallelProcess.Close()
             Tile.GenerationProgress = 95
@@ -2849,13 +3636,25 @@ Public Class GenerationWorker
     Public Sub MinutorFinalGeneration(ByRef Tile As Generation, ByRef currentParallelProcess As Process, ByRef currentParallelProcessInfo As ProcessStartInfo)
 
         If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\batchfiles\7-1-log-minutors.bat") Then
+            Dim exportPath As String = If(String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToExport), ClassWorker.MyTilesSettings.PathToScriptsFolder, ClassWorker.MyTilesSettings.PathToExport)
+            Dim worldDir As String = Path.Combine(exportPath, ClassWorker.MyWorldSettings.WorldName)
+            Dim spanDesc As String = ""
+            If IsWorldRegionSpanTooLargeForMinutor(worldDir, spanDesc) Then
+                WriteLog($"Skipping full-world Minutor preview ({spanDesc} blocks exceeds 32-bit Minutor limit; check old .mca files in region folder).")
+                Tile.GenerationProgress = 100
+                Return
+            End If
+
             Tile.Comment = "Creating Preview Image"
             WriteLog(Tile.Comment)
             LatestMessage = Tile.TileName & ": " & Tile.Comment
             currentParallelProcessInfo.FileName = ClassWorker.MyTilesSettings.PathToScriptsFolder & "\batchfiles\7-1-log-minutors.bat"
             currentParallelProcess = Process.Start(currentParallelProcessInfo)
             processList.Add(currentParallelProcess)
-            currentParallelProcess.WaitForExit()
+            If Not currentParallelProcess.WaitForExit(90000) Then
+                KillProcessTreeSafe(currentParallelProcess.Id)
+                WriteLog("Minutor final preview timed out after 90s — skipping preview image.")
+            End If
             processList.Remove(currentParallelProcess)
             currentParallelProcess.Close()
             Tile.GenerationProgress = 100
@@ -2894,6 +3693,7 @@ Public Class GenerationWorker
     End Sub
 
     Public Sub Finished()
+        ClassWorker.ClearUnfinishedGeneration()
         If ClassWorker.MyTilesSettings.alertAfterFinish Then
             Try
                 Dim localMail As New MailAddress(ClassWorker.MyTilesSettings.alertMail)
@@ -2926,9 +3726,9 @@ Public Class GenerationWorker
                 WriteLog(ex.Message)
                 MsgBox(ex.Message)
             End Try
-            keepRunning = False
-            GenerationComplete = True
         End If
+        keepRunning = False
+        GenerationComplete = True
     End Sub
 
 #End Region
@@ -2971,6 +3771,7 @@ Public Class GenerationWorker
                     If ClassWorker.MyWorldSettings.generateFullEarth Then
                         ScriptBatchFile.WriteLine($"if Not exist ""%PathToTempOSM%\osm\all"" mkdir ""%PathToTempOSM%\osm\all""")
                         WriteOsmiumLayerFilters(ScriptBatchFile, osmiumExe, "%PathToTempOSM%\osm\output.osm.pbf", "%PathToTempOSM%\osm\all")
+                        WriteOsmAllRepairAndIndexBatch(ScriptBatchFile)
                     End If
                 Else
                     Dim bboxArg As String = ComputeSelectionBboxArg()
@@ -3150,73 +3951,8 @@ Public Class GenerationWorker
                     WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.OsmbatGeneration, "After")
                     ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\output.osm""")
 
-                    'QGIS REPAIR
-
-                    Dim useRoadsSingle As Boolean = ClassWorker.MyWorldSettings.highways OrElse ClassWorker.MyWorldSettings.streets OrElse ClassWorker.MyWorldSettings.small_streets
-            Dim pythonFile As StreamWriter
-                    pythonFile = My.Computer.FileSystem.OpenTextFileWriter($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\all_repair.py", False, System.Text.Encoding.ASCII)
-                    Dim PathReversedSlash = Replace(ClassWorker.MyTilesSettings.PathToTempOSM, "\", "/")
-                    pythonFile.WriteLine("try:" & Environment.NewLine &
-                                vbTab & "import os" & Environment.NewLine &
-                                vbTab & "from PyQt5.QtCore import *" & Environment.NewLine &
-                                vbTab & "import processing" & Environment.NewLine)
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/urban.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/urban.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons|subset=\""other_tags\"" = \'\""leaf_type\""=>\""broadleaved\""\'','OUTPUT':'" & PathReversedSlash & "/osm/all/broadleaved.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons|subset=\""other_tags\"" = \'\""leaf_type\""=>\""needleleaved\""\'','OUTPUT':'" & PathReversedSlash & "/osm/all/needleleaved.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/mixedforest.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/beach.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/beach.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/grass.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/grass.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/farmland.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/farmland.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/meadow.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/meadow.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/quarry.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/quarry.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/water.osm|layername=multipolygons|subset=\""natural\"" = \'water\'','OUTPUT':'" & PathReversedSlash & "/osm/all/water.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/glacier.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/glacier.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/wetland.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/wetland.shp'})")
-                    pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/swamp.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/swamp.shp'})")
-                    pythonFile.WriteLine(vbTab & "os.kill(os.getpid(), 9)")
-                    pythonFile.WriteLine("except:" & Environment.NewLine &
-                                vbTab & "with open(os.path.join(os.getenv('APPDATA') + '/', 'EarthTilesPythonError'), 'w') as fp:" & Environment.NewLine &
-                                vbTab & vbTab & "pass" & Environment.NewLine &
-                                vbTab & "os.kill(os.getpid(), 9)" & Environment.NewLine)
-                    pythonFile.Close()
-
-                    Dim qgisExecutableName As String = ""
-                    If My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToQGIS}\bin\qgis-bin.exe") Then
-                        qgisExecutableName = "qgis-bin.exe"
-                    ElseIf My.Computer.FileSystem.FileExists($"{ClassWorker.MyTilesSettings.PathToQGIS}\bin\qgis-ltr-bin.exe") Then
-                        qgisExecutableName = "qgis-ltr-bin.exe"
-                    Else
-                        qgisExecutableName = "qgis-bin.exe"
-                    End If
-
-                    ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\all_repair.py""")
-
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\urban.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\broadleaved.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\needleleaved.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\mixedforest.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\beach.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\grass.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\farmland.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\meadow.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\quarry.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\water.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\glacier.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\wetland.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\swamp.dbf""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\urban.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\forest.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\beach.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\grass.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\farmland.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\meadow.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\quarry.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\water.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\glacier.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\wetland.osm""")
-                    ScriptBatchFile.WriteLine($"del ""%PathToTempOSM%\osm\all\swamp.osm""")
-
-                    ScriptBatchFile.WriteLine()
+                    'QGIS REPAIR + SPATIAL INDEXING
+                    WriteOsmAllRepairAndIndexBatch(ScriptBatchFile)
 
                 End If
                 End If ' End Else (fallback osmconvert/osmfilter)
@@ -3250,6 +3986,85 @@ Public Class GenerationWorker
             WriteLog(ex.Message)
             Throw New Exception($"File '1-osmconvert.bat' could not be saved. {ex.Message}")
         End Try
+    End Sub
+
+    Private Sub WriteOsmAllRepairAndIndexBatch(ScriptBatchFile As StreamWriter)
+        Dim osmDir As String = "%PathToTempOSM%\osm\all"
+        If HasOgr2Ogr() Then
+            ScriptBatchFile.WriteLine($"if exist ""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\o4w_env.bat"" call ""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\o4w_env.bat""")
+            ScriptBatchFile.WriteLine("set GDAL_NUM_THREADS=1")
+            ScriptBatchFile.WriteLine("set GDAL_CACHEMAX=512")
+            ScriptBatchFile.WriteLine("set OGR_GEOMETRY_ACCEPT_UNCLOSED_RING=NO")
+            Dim ogrExe As String = $"{ClassWorker.MyTilesSettings.PathToQGIS}\bin\ogr2ogr.exe"
+            Dim ogrLayers As New List(Of Tuple(Of String, String, String)) From {
+                Tuple.Create("urban", "urban", ""),
+                Tuple.Create("broadleaved", "forest", "other_tags LIKE '%%\""leaf_type\""=>\""broadleaved\""%%'"),
+                Tuple.Create("needleleaved", "forest", "other_tags LIKE '%%\""leaf_type\""=>\""needleleaved\""%%'"),
+                Tuple.Create("mixedforest", "forest", ""),
+                Tuple.Create("beach", "beach", ""),
+                Tuple.Create("grass", "grass", ""),
+                Tuple.Create("farmland", "farmland", ""),
+                Tuple.Create("meadow", "meadow", ""),
+                Tuple.Create("quarry", "quarry", ""),
+                Tuple.Create("water", "water", "\""natural\"" = 'water'"),
+                Tuple.Create("glacier", "glacier", ""),
+                Tuple.Create("wetland", "wetland", ""),
+                Tuple.Create("swamp", "swamp", "")
+            }
+            For Each layerSpec In ogrLayers
+                Dim outName = layerSpec.Item1
+                Dim srcName = layerSpec.Item2
+                Dim whereClause = layerSpec.Item3
+                Dim sql As String = If(String.IsNullOrEmpty(whereClause), "SELECT osm_id FROM multipolygons", $"SELECT osm_id FROM multipolygons WHERE {whereClause}")
+                ScriptBatchFile.WriteLine($"if exist ""{osmDir}\{srcName}.osm"" ""{ogrExe}"" -overwrite -f ""ESRI Shapefile"" -lco SPATIAL_INDEX=YES ""{osmDir}\{outName}.shp"" ""{osmDir}\{srcName}.osm"" -sql ""{sql}"" -nln ""{outName}"" -makevalid -explodecollections -nlt MULTIPOLYGON")
+            Next
+
+            ' Also pre-index line/point .osm files (e.g. river.osm, road/border/stream .osm) into _idx_<stem>.shp + .qix
+            For Each spec In GetOsmLinePointIndexSpecs()
+                Dim stem As String = spec.Item1
+                Dim sqlExpr As String = spec.Item2.Replace("%", "%%")
+                Dim geomType As String = spec.Item3
+                ScriptBatchFile.WriteLine($"if exist ""{osmDir}\{stem}.osm"" ""{ogrExe}"" -overwrite -f ""ESRI Shapefile"" -lco SPATIAL_INDEX=YES ""{osmDir}\_idx_{stem}.shp"" ""{osmDir}\{stem}.osm"" -sql ""{sqlExpr}"" -nlt {geomType}")
+                ScriptBatchFile.WriteLine($"if exist ""{osmDir}\_idx_{stem}.dbf"" del ""{osmDir}\_idx_{stem}.dbf""")
+            Next
+        Else
+            Dim pythonFile As StreamWriter = My.Computer.FileSystem.OpenTextFileWriter($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\all_repair.py", False, System.Text.Encoding.ASCII)
+            Dim PathReversedSlash = Replace(ClassWorker.MyTilesSettings.PathToTempOSM, "\", "/")
+            pythonFile.WriteLine("try:" & Environment.NewLine &
+                        vbTab & "import os" & Environment.NewLine &
+                        vbTab & "from PyQt5.QtCore import *" & Environment.NewLine &
+                        vbTab & "import processing" & Environment.NewLine)
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/urban.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/urban.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons|subset=\""other_tags\"" = \'\""leaf_type\""=>\""broadleaved\""\'','OUTPUT':'" & PathReversedSlash & "/osm/all/broadleaved.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons|subset=\""other_tags\"" = \'\""leaf_type\""=>\""needleleaved\""\'','OUTPUT':'" & PathReversedSlash & "/osm/all/needleleaved.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/forest.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/mixedforest.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/beach.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/beach.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/grass.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/grass.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/farmland.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/farmland.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/meadow.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/meadow.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/quarry.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/quarry.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/water.osm|layername=multipolygons|subset=\""natural\"" = \'water\'','OUTPUT':'" & PathReversedSlash & "/osm/all/water.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/glacier.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/glacier.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/wetland.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/wetland.shp'})")
+            pythonFile.WriteLine(vbTab & "processing.run(""native:fixgeometries"", {'INPUT':'" & PathReversedSlash & "/osm/all/swamp.osm|layername=multipolygons','OUTPUT':'" & PathReversedSlash & "/osm/all/swamp.shp'})")
+            pythonFile.WriteLine(vbTab & "os.kill(os.getpid(), 9)")
+            pythonFile.WriteLine("except:" & Environment.NewLine &
+                        vbTab & "with open(os.path.join(os.getenv('APPDATA') + '/', 'EarthTilesPythonError'), 'w') as fp:" & Environment.NewLine &
+                        vbTab & vbTab & "pass" & Environment.NewLine &
+                        vbTab & "os.kill(os.getpid(), 9)" & Environment.NewLine)
+            pythonFile.Close()
+
+            Dim qgisExecutableName As String = GetQgisExecutableName()
+            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\all_repair.py""")
+        End If
+
+        For Each dbfName In {"urban", "broadleaved", "needleleaved", "mixedforest", "beach", "grass", "farmland", "meadow", "quarry", "water", "glacier", "wetland", "swamp"}
+            ScriptBatchFile.WriteLine($"if exist ""{osmDir}\{dbfName}.dbf"" del ""{osmDir}\{dbfName}.dbf""")
+        Next
+        For Each osmName In {"urban", "forest", "beach", "grass", "farmland", "meadow", "quarry", "water", "glacier", "wetland", "swamp"}
+            ScriptBatchFile.WriteLine($"if exist ""{osmDir}\{osmName}.osm"" del ""{osmDir}\{osmName}.osm""")
+        Next
+        ScriptBatchFile.WriteLine()
     End Sub
 
     Public Sub OsmbatBatchExport(Tile As String)
@@ -4032,15 +4847,16 @@ Public Class GenerationWorker
             End If
             'open project and run script (isolated per worker slot; no global taskkill python.exe)
 
-            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISProject%\MinecraftEarthTiles.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}.py""")
+            ScriptBatchFile.WriteLine($"if Not exist ""%PathToQGISProject%\qgis_profile"" mkdir ""%PathToQGISProject%\qgis_profile""")
+            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISProject%\MinecraftEarthTiles.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}.py""")
             If ClassWorker.MyWorldSettings.bathymetry Then
-                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISBathymetry%\MinecraftEarthTiles_Bathymetry.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_bathymetry.py""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISBathymetry%\MinecraftEarthTiles_Bathymetry.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_bathymetry.py""")
             End If
             If ClassWorker.MyWorldSettings.TerrainSource = "High Quality Offline Terrain (Addon)" Then
-                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISTerrain%\MinecraftEarthTiles_Terrain.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_terrain.py""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISTerrain%\MinecraftEarthTiles_Terrain.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_terrain.py""")
             End If
             If ClassWorker.MyWorldSettings.offlineHeightmap Then
-                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --project ""%PathToQGISHeightmap%\MinecraftEarthTiles_Heightmap.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_heightmap.py""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\{qgisExecutableName}"" --noversioncheck --nologo --noplugins --profiles-path ""%PathToQGISProject%\qgis_profile"" --project ""%PathToQGISHeightmap%\MinecraftEarthTiles_Heightmap.qgz"" --code ""{ClassWorker.MyTilesSettings.PathToScriptsFolder}\python\{Tile}_heightmap.py""")
             End If
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.QgisGeneration, "After")
@@ -4058,7 +4874,7 @@ Public Class GenerationWorker
 
     Public Sub TartoolBatchExport(Tile As String)
         Try
-            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 Then
+            If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) = 1 AndAlso Not HasOfflineHqHeightmap() Then
 
                 CreateFilesAndFolders(Tile)
 
@@ -4229,7 +5045,7 @@ Public Class GenerationWorker
                 borderN = LatiNumber + 1
             Else
                 borderS = (-1 * LatiNumber) - CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) + 1
-                borderN = (-1 * LatiNumber)
+                borderN = (-1 * LatiNumber) + 1
             End If
             If LongDir = "E" Then
                 borderW = LongNumber
@@ -4239,16 +5055,29 @@ Public Class GenerationWorker
                 borderE = (-1 * LongNumber) + CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16)
             End If
 
+            Dim inv = CultureInfo.InvariantCulture
+            Dim projWinArgs As String = $"{borderW.ToString(inv)} {borderN.ToString(inv)} {borderE.ToString(inv)} {borderS.ToString(inv)}"
+            Dim useOfflineHq As Boolean = HasOfflineHqHeightmap() AndAlso (borderN <= 84.0 AndAlso borderS >= -84.0)
+
             If CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16) > 1 Then
 
-                If ClassWorker.MyWorldSettings.offlineHeightmap Then
-                    ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {borderW} {borderN} {borderE} {borderS} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISHeightmap%\TifFiles\HQheightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
+                If useOfflineHq Then
+                    ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {projWinArgs} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISHeightmap%\TifFiles\HQheightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
                 Else
-                    ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {borderW} {borderN} {borderE} {borderS} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISProject%\TifFiles\heightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
+                    ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {projWinArgs} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISProject%\TifFiles\heightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
                 End If
+            ElseIf useOfflineHq Then
+                ' Offline 3-arcsecond HQheightmap.tif at 1 degree per tile: crop window once, then export 16-bit heightmap + 16-bit slope PNG
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -projwin {projWinArgs} ""%PathToQGISHeightmap%\TifFiles\HQheightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_crop.tif""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_crop.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdaldem.exe"" slope ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_crop.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_slope.tif"" -s 111120 -compute_edges")
+                ' NOTE: Keep 'heightmap\%Tile%_slope.png' generated here for offline 1-degree heightmaps; AreTileProcessedImagesReady() checks it on resume.
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -Of PNG -ot UInt16 -scale 0 90 0 65535 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_slope.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_slope.png""")
+                ScriptBatchFile.WriteLine($"if exist ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_crop.tif"" del /q ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_crop.tif""")
+                ScriptBatchFile.WriteLine($"if exist ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_slope.tif"" del /q ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_hq_slope.tif""")
             Else
                 'Backup for ocean Tiles
-                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {borderW} {borderN} {borderE} {borderS} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISProject%\TifFiles\heightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -projwin {projWinArgs} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToQGISProject%\TifFiles\heightmap.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
                 'JAXA Heightmap, if available
                 ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdal_translate.exe"" -a_nodata none -outsize {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.BlocksPerTile} -Of PNG -ot UInt16 -scale -1152 8848 0 65535 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\{TilesOneMoreDigit}\{TilesOneMoreDigit}_AVE_DSM.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png""")
                 ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToQGIS}\bin\gdaldem.exe"" slope ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\{TilesOneMoreDigit}\{TilesOneMoreDigit}_AVE_DSM.tif"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\{TilesOneMoreDigit}\{TilesOneMoreDigit}_AVE_DSM_slope.tif"" -s 111120 -compute_edges")
@@ -4303,88 +5132,88 @@ Public Class GenerationWorker
                 NewTile = Tile
             End If
 
-            ' Brief 1s settle delay for HDD / antivirus file-handle release before ImageMagick
-            ScriptBatchFile.WriteLine("timeout /t 1 /nobreak >nul")
-
-            If ClassWorker.MyWorldSettings.Heightmap_Error_Correction Then
-                'prepare water images
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_temp.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_temp.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_temp.png"" -draw ""point 1,1"" -fill black ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_temp.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_temp.png"" -draw ""point 1,1"" -fill black ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_temp.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert -negate ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_temp.png"" -threshold 1%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_mask.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert -negate ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_temp.png"" -threshold 1%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_mask.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_mask.png"" -transparent black ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_mask.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_mask.png"" -transparent black ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_mask.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" composite -gravity center ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_mask.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_river_mask.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_transparent.png""")
-
-                'fill holes in the heightmap (JAXA)
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png"" -transparent black -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_removed_invalid.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_removed_invalid.png"" -channel A -morphology EdgeIn Diamond -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_edges.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_edges.png"" {NumberOfResize} -layers RemoveDups -filter Gaussian -resize %BlocksPerTile%x%BlocksPerTile%! -reverse -background None -flatten -alpha off -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_invalid_filled.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_invalid_filled.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_removed_invalid.png"" -compose over -composite -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_unsmoothed.png""")
-
-                'Fixing rivers in 16 bit heightmap
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_unsmoothed.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_water_transparent.png"" -compose over -composite -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_blacked.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_blacked.png"" -transparent white -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_removed.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_removed.png"" -channel A -morphology EdgeIn Diamond -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_edges.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_edges.png"" ( +clone -channel A -morphology EdgeIn Diamond +channel +write sparse-color:""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%vf.txt"" -sparse-color Voronoi ""@%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%vf.txt""  -alpha off -depth 16 ) -compose DstOver -composite ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_filled.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_filled.png"" -level 0.002%%,100.002%% ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_filled.png""")
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_filled.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_water_removed.png"" -compose over -composite -depth 16 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png""")
-            Else
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%_exported.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png""")
-            End If
-            ''ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png"" -blur 5 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png""")
-            ''ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png"" -blur 5 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png""")
-            ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png"" -morphology Convolve Gaussian:0x2 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png""")
-            ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png"" -morphology Convolve Gaussian:0x2 ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png""")
-
+            ' Unified single-process in-memory ImageMagick pipeline (mpr: registers + -respect-parentheses):
+            ' eliminates ~23 process launches and ~15 intermediate PNG writes per tile (0 SSD writes).
+            Dim tileExpDir As String = $"%PathToScriptsFolder%\image_exports\%Tile%"
+            Dim hmExpDir As String = $"{tileExpDir}\heightmap"
             Dim scale As Double = Math.Round(36768000 / ((CType(ClassWorker.MyWorldSettings.BlocksPerTile, Int16) * (360 / CType(ClassWorker.MyWorldSettings.TilesPerMap, Int16)))), 1)
 
+            Dim climateOps As String = ""
             If scale < 25 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png"" -sample 3.125%% -magnify -magnify -magnify -magnify -magnify -define png:color-type=6 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png""")
+                climateOps = "-sample 3.125%% -magnify -magnify -magnify -magnify -magnify -define png:color-type=6"
             ElseIf scale < 50 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png"" -sample 6.25%% -magnify -magnify -magnify -magnify -define png:color-type=6 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png""")
+                climateOps = "-sample 6.25%% -magnify -magnify -magnify -magnify -define png:color-type=6"
             ElseIf scale < 100 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png"" -sample 12.5%% -magnify -magnify -magnify -define png:color-type=6 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png""")
+                climateOps = "-sample 12.5%% -magnify -magnify -magnify -define png:color-type=6"
             ElseIf scale < 200 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png"" -sample 25%% -magnify -magnify -define png:color-type=6 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png""")
+                climateOps = "-sample 25%% -magnify -magnify -define png:color-type=6"
             ElseIf scale < 500 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png"" -sample 50%% -magnify -define png:color-type=6 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_climate.png""")
+                climateOps = "-sample 50%% -magnify -define png:color-type=6"
             End If
 
+            Dim oceanOps As String = ""
             If scale < 50 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 1.5625%% -magnify -magnify -magnify -magnify -magnify -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 1.5625%% -magnify -magnify -magnify -magnify -magnify -magnify"
             ElseIf scale < 100 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 3.125%% -magnify -magnify -magnify -magnify -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 3.125%% -magnify -magnify -magnify -magnify -magnify"
             ElseIf scale < 200 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 6.25%% -magnify -magnify -magnify -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 6.25%% -magnify -magnify -magnify -magnify"
             ElseIf scale < 500 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 12.5%% -magnify -magnify -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 12.5%% -magnify -magnify -magnify"
             ElseIf scale < 1000 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 25%% -magnify -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 25%% -magnify -magnify"
             ElseIf scale < 2000 Then
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png"" -sample 50%% -magnify ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_ocean_temp.png""")
+                oceanOps = "-sample 50%% -magnify"
             End If
 
-            If Not ClassWorker.MyWorldSettings.terrainModifier = 0 Then
-                Select Case ClassWorker.MyWorldSettings.terrainModifier
-                    Case -2
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain.png"" -channel R -level -15%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png"" -channel G -level -5%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                    Case -1
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain.png"" -channel R -level -5%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png"" -channel G -level -2%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                    Case 1
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain.png"" -channel G -level -2%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png"" -channel R -level -0%%,100%%,0.9 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                    Case 2
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain.png"" -channel G -level -5%%,100%% ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                        ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png"" -channel R -level 0%%,100%%,0.8 ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png""")
-                End Select
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_modified.png"" -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_reduced_colors.png""")
+            Dim terrainModOps As String = ""
+            Select Case ClassWorker.MyWorldSettings.terrainModifier
+                Case -2
+                    terrainModOps = "-channel R -level -15%%,100%% -channel G -level -5%%,100%% +channel"
+                Case -1
+                    terrainModOps = "-channel R -level -5%%,100%% -channel G -level -2%%,100%% +channel"
+                Case 1
+                    terrainModOps = "-channel G -level -2%%,100%% -channel R -level -0%%,100%%,0.9 +channel"
+                Case 2
+                    terrainModOps = "-channel G -level -5%%,100%% -channel R -level 0%%,100%%,0.8 +channel"
+            End Select
+
+            ' NOTE: Keep '{Tile}_terrain_reduced_colors.png' as the LAST image generated by 5-magick.bat.
+            ' AreTileProcessedImagesReady() uses this file as the completion marker for QGIS/GDAL/ImageMagick.
+            ' If you rename or move this output, update AreTileProcessedImagesReady() as well.
+            ScriptBatchFile.WriteLine($"""%PathToMagick%"" -respect-parentheses ^")
+            If ClassWorker.MyWorldSettings.Heightmap_Error_Correction Then
+                ScriptBatchFile.WriteLine($"  ( ( ""{tileExpDir}\%Tile%_water.png"" -draw ""point 1,1"" -fill black -negate -threshold 1%% -transparent black ) ^")
+                ScriptBatchFile.WriteLine($"    ( ""{tileExpDir}\%Tile%_river.png"" -draw ""point 1,1"" -fill black -negate -threshold 1%% -transparent black ) ^")
+                ScriptBatchFile.WriteLine($"    -swap 0,1 -gravity center -compose over -composite +write mpr:water_trans ) +delete ^")
+                ScriptBatchFile.WriteLine($"  ( ""{hmExpDir}\%Tile%_exported.png"" -transparent black -depth 16 +write mpr:rem_inv ^")
+                ScriptBatchFile.WriteLine($"    -channel A -morphology EdgeIn Diamond +channel -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    {NumberOfResize} -layers RemoveDups -filter Gaussian -resize %BlocksPerTile%x%BlocksPerTile%! -reverse -background None -flatten -alpha off -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    mpr:rem_inv -compose over -composite -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    mpr:water_trans -compose over -composite -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    -transparent white -depth 16 +write mpr:water_rem ^")
+                ScriptBatchFile.WriteLine($"    -channel A -morphology EdgeIn Diamond +channel -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    ( +clone -channel A -morphology EdgeIn Diamond +channel +write sparse-color:""{hmExpDir}\%Tile%vf.txt"" -sparse-color Voronoi ""@{hmExpDir}\%Tile%vf.txt"" -alpha off -depth 16 ) -compose DstOver -composite ^")
+                ScriptBatchFile.WriteLine($"    -level 0.002%%,100.002%% ^")
+                ScriptBatchFile.WriteLine($"    mpr:water_rem -compose over -composite -depth 16 ^")
+                ScriptBatchFile.WriteLine($"    -morphology Convolve Gaussian:0x2 +write ""{hmExpDir}\%Tile%.png"" ) +delete ^")
             Else
-                ScriptBatchFile.WriteLine($"""%PathToMagick%"" convert ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain.png"" -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%_terrain_reduced_colors.png""")
+                ScriptBatchFile.WriteLine($"  ( ""{hmExpDir}\%Tile%_exported.png"" -morphology Convolve Gaussian:0x2 +write ""{hmExpDir}\%Tile%.png"" ) +delete ^")
+            End If
+            ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%.png"" -morphology Convolve Gaussian:0x2 +write ""{tileExpDir}\%Tile%.png"" ) +delete ^")
+            If Not String.IsNullOrEmpty(climateOps) Then
+                ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%_climate.png"" {climateOps} +write ""{tileExpDir}\%Tile%_climate.png"" ) +delete ^")
+            End If
+            If Not String.IsNullOrEmpty(oceanOps) Then
+                ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%_ocean_temp.png"" {oceanOps} +write ""{tileExpDir}\%Tile%_ocean_temp.png"" ) +delete ^")
+            End If
+            If Not String.IsNullOrEmpty(terrainModOps) Then
+                ScriptBatchFile.WriteLine($"  ""{tileExpDir}\%Tile%_terrain.png"" {terrainModOps} -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""{tileExpDir}\%Tile%_terrain_reduced_colors.png""")
+            Else
+                ScriptBatchFile.WriteLine($"  ""{tileExpDir}\%Tile%_terrain.png"" -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""{tileExpDir}\%Tile%_terrain_reduced_colors.png""")
+            End If
+            If ClassWorker.MyWorldSettings.Heightmap_Error_Correction Then
+                ScriptBatchFile.WriteLine($"if exist ""{hmExpDir}\%Tile%vf.txt"" del /q ""{hmExpDir}\%Tile%vf.txt""")
             End If
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.ImageMagickGeneration, "After")
@@ -4476,7 +5305,7 @@ Public Class GenerationWorker
                 ScriptBatchFile.WriteLine($"""C:\Windows\system32\xcopy.exe"" /y ""%PathToScriptsFolder%\image_exports\%Tile%\%Tile%.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\{NewTile}.png*""")
                 ScriptBatchFile.WriteLine($"""C:\Windows\system32\xcopy.exe"" /y ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\%Tile%.png"" ""%PathToScriptsFolder%\image_exports\%Tile%\heightmap\{NewTile}.png*""")
             End If
-            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{ClassWorker.MyTilesSettings.PathToScriptsFolder.Replace("\", "/")}/"" {ReplacedString} {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {MapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} {NewTile} {NewBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create}")
+            ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{ClassWorker.MyTilesSettings.PathToScriptsFolder.Replace("\", "/")}/"" {ReplacedString} {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {MapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} {NewTile} {NewBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles}")
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.WpScriptGeneration, "After")
             If ClassWorker.MyTilesSettings.cmdPause Or PauseForDebugging Then
@@ -4570,10 +5399,11 @@ Public Class GenerationWorker
                 NewTile = Tile
             End If
 
-            Dim depth As String = "255"
-            If ClassWorker.MyTilesSettings.version = "1.18" Or ClassWorker.MyWorldSettings.MapVersion = "1.19" Then
-                depth = "319"
+            Dim depthInt As Integer = 255
+            If Not Int32.TryParse(ClassWorker.MyWorldSettings.upperBuildLimit, depthInt) OrElse depthInt <= 0 Then
+                depthInt = If(ClassWorker.MyWorldSettings.MapVersion = "1.18" OrElse ClassWorker.MyWorldSettings.MapVersion = "1.19" OrElse ClassWorker.MyWorldSettings.MapVersion = "1.20", 320, 256)
             End If
+            Dim depth As String = (depthInt - 1).ToString()
 
             ScriptBatchFile = My.Computer.FileSystem.OpenTextFileWriter($"{ClassWorker.MyTilesSettings.PathToScriptsFolder}\batchfiles\{Tile}\6-1-minutors.bat", False, System.Text.Encoding.ASCII)
             WriteTilesVariablesToBatch(ScriptBatchFile, Tile)
@@ -4668,9 +5498,8 @@ Public Class GenerationWorker
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\settings.xml"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\selection.xml"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports\" & ClassWorker.MyWorldSettings.WorldName & "\session.lock"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")
-            ScriptBatchFile.WriteLine("pushd """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports\""")
-            ScriptBatchFile.WriteLine("For /r %%i in (*.mca) do  ""C:\Windows\system32\xcopy.exe"" /Y ""%%i"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & "\region\""")
-            ScriptBatchFile.WriteLine("popd")
+            ' Single-process batch copy of all .mca region files (avoids spawning xcopy.exe hundreds of times; no extra temp copies)
+            ScriptBatchFile.WriteLine("powershell -NoProfile -Command ""Get-ChildItem -LiteralPath '" & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\wpscript\exports' -Filter '*.mca' -Recurse -File | Copy-Item -Destination '" & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & "\region' -Force""")
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.CombineGeneration, "After")
             If ClassWorker.MyTilesSettings.cmdPause Then
@@ -4710,11 +5539,13 @@ Public Class GenerationWorker
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.MinutorFinalGeneration, "Before")
 
             If Not ClassWorker.MyTilesSettings.PathToMinutor = "" And ClassWorker.MyTilesSettings.minutor = True Then
-                Dim depth As String = "255"
-                If ClassWorker.MyTilesSettings.version = "1.18" Or ClassWorker.MyWorldSettings.MapVersion = "1.19" Then
-                    depth = "319"
+                Dim exportPath As String = If(String.IsNullOrEmpty(ClassWorker.MyTilesSettings.PathToExport), ClassWorker.MyTilesSettings.PathToScriptsFolder, ClassWorker.MyTilesSettings.PathToExport)
+                Dim depthInt As Integer = 255
+                If Not Int32.TryParse(ClassWorker.MyWorldSettings.upperBuildLimit, depthInt) OrElse depthInt <= 0 Then
+                    depthInt = If(ClassWorker.MyWorldSettings.MapVersion = "1.18" OrElse ClassWorker.MyWorldSettings.MapVersion = "1.19" OrElse ClassWorker.MyWorldSettings.MapVersion = "1.20", 320, 256)
                 End If
-                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToMinutor}"" --world ""{ClassWorker.MyTilesSettings.PathToExport}\{ClassWorker.MyWorldSettings.WorldName}"" --depth {depth} --savepng ""{ClassWorker.MyTilesSettings.PathToExport}\{ClassWorker.MyWorldSettings.WorldName}\{ClassWorker.MyWorldSettings.WorldName}.png""")
+                Dim depth As String = (depthInt - 1).ToString()
+                ScriptBatchFile.WriteLine($"""{ClassWorker.MyTilesSettings.PathToMinutor}"" --world ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}"" --depth {depth} --savepng ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\{ClassWorker.MyWorldSettings.WorldName}.png""")
             End If
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.MinutorFinalGeneration, "After")

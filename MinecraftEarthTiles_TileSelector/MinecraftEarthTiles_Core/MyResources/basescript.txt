@@ -286,6 +286,40 @@
 	if not use_bathymetry_addon:
 		_setup_fast_layers("_bathymetry.png", ("land_polygons", "land_polygons_inverted"))
 
+	# Automatically swap any OsmData/*.osm layer to pre-indexed OsmData/_idx_<stem>.shp (+ .qix) when available
+	for lyr in all_layers:
+		if lyr.id() in _fast_node_for_layer_id:
+			continue
+		try:
+			raw_src = lyr.source().split("|")[0].strip()
+			if not raw_src or not raw_src.lower().endswith(".osm"):
+				continue
+			if not os.path.isabs(raw_src):
+				hp = project.homePath()
+				if hp:
+					raw_src = os.path.join(hp, raw_src)
+			raw_src = os.path.normpath(raw_src)
+			osm_dir = os.path.dirname(raw_src)
+			stem = os.path.splitext(os.path.basename(raw_src))[0]
+			idx_shp = os.path.join(osm_dir, "_idx_" + stem + ".shp")
+			idx_qix = os.path.join(osm_dir, "_idx_" + stem + ".qix")
+			orig_node = node_by_id.get(lyr.id())
+			if os.path.exists(idx_shp) and os.path.exists(idx_qix) and orig_node is not None and orig_node.parent() is not None:
+				idx_lyr = QgsVectorLayer(idx_shp, "_idx_" + lyr.name(), "ogr")
+				if idx_lyr.isValid():
+					idx_lyr.setRenderer(lyr.renderer().clone())
+					idx_lyr.setBlendMode(lyr.blendMode())
+					idx_lyr.setOpacity(lyr.opacity())
+					idx_lyr.setSimplifyMethod(lyr.simplifyMethod())
+					project.addMapLayer(idx_lyr, False)
+					parent = orig_node.parent()
+					idx_pos = parent.children().index(orig_node)
+					idx_node = parent.insertLayer(idx_pos, idx_lyr)
+					idx_node.setItemVisibilityChecked(Qt.Unchecked)
+					_fast_node_for_layer_id[lyr.id()] = idx_node
+		except Exception:
+			pass
+
 	# Build a single reusable layout/map/exporter instead of recreating 65x per tile
 	layout = QgsPrintLayout(project)
 	layout.initializeDefaults()
@@ -367,6 +401,9 @@
 	for customLayer in customLayers:
 		export_specs.append(("_custom_" + customLayer + ".png", (customLayer,), True))
 
+	# NOTE: Keep '_zirconium.png' (last ore above) and '.png' as the final outputs of basescript.txt.
+	# AreTileQgisImagesReady() in GenerationWorker.vb relies on this export order (plus optional addon overwrites)
+	# to detect whether QGIS image generation already finished for a tile when resuming an interrupted run.
 	export_specs.append((".png", ("heightmap_source", "heightmap_background"), True))
 
 	resolved_specs = [(suffix, _match_nodes(prefixes), enabled) for (suffix, prefixes, enabled) in export_specs]
