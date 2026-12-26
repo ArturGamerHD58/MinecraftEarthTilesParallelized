@@ -59,26 +59,54 @@ var _wpTerrainCache = {};
 var _wpWorldCache = {};
 function _loadLayerCached(fullPath) {
 	if (!_wpLayerCache.hasOwnProperty(fullPath)) {
-		_wpLayerCache[fullPath] = _loadLayerCached(fullPath);
+		_wpLayerCache[fullPath] = wp.getLayer().fromFile(fullPath).go();
 	}
 	return _wpLayerCache[fullPath];
 }
 function _loadTerrainCached(fullPath) {
 	if (!_wpTerrainCache.hasOwnProperty(fullPath)) {
-		_wpTerrainCache[fullPath] = _loadTerrainCached(fullPath);
+		_wpTerrainCache[fullPath] = wp.getTerrain().fromFile(fullPath).go();
 	}
 	return _wpTerrainCache[fullPath];
 }
 function _loadWorldCached(fullPath) {
 	if (!_wpWorldCache.hasOwnProperty(fullPath)) {
-		_wpWorldCache[fullPath] = _loadWorldCached(fullPath);
+		_wpWorldCache[fullPath] = wp.getWorld().fromFile(fullPath).go();
 	}
 	return _wpWorldCache[fullPath];
 }
 
-function processSingleTile(directionLatitude, latitude, directionLongitute, longitute, heightmapName) {
-	var Myimage = null;
-	var PixelColor = null;
+var _wpBatchEntries = [];
+if ( batchManifestPath && batchManifestPath !== "" ) {
+	var _manifestFile = new java.io.File(batchManifestPath);
+	if ( _manifestFile.isFile() ) {
+		var _br = new java.io.BufferedReader(new java.io.FileReader(_manifestFile));
+		var _line;
+		while ( (_line = _br.readLine()) !== null ) {
+			_line = String(_line).trim();
+			if ( _line === "" ) continue;
+			var _parts = _line.split("|");
+			if ( _parts.length < 6 ) continue;
+			_wpBatchEntries.push([_parts[0], parseInt(_parts[1]), _parts[2], parseInt(_parts[3]), _parts[4], _parts[5]]);
+		}
+		_br.close();
+	}
+} else {
+	_wpBatchEntries.push([directionLatitude, latitude, directionLongitute, longitute, heightmapName, ""]);
+}
+
+var Myimage = null;
+var PixelColor = null;
+for ( var _bi = 0; _bi < _wpBatchEntries.length; _bi++ ) {
+	var _be = _wpBatchEntries[_bi];
+	directionLatitude = _be[0];
+	latitude = _be[1];
+	directionLongitute = _be[2];
+	longitute = _be[3];
+	heightmapName = _be[4];
+	var _batchTileId = _be[5];
+	if ( _batchTileId !== "" ) print("BATCH_TILE_START:" + _batchTileId);
+	try {
 
 
 	//shift calculations
@@ -6576,35 +6604,12 @@ if ( true ) {
 
 }
 
-}
-
-// Entry point: batch mode if batchManifestPath (arguments[41]) is provided, otherwise single-tile mode
-if ( batchManifestPath && batchManifestPath !== "" ) {
-	var _manifestFile = new java.io.File(batchManifestPath);
-	if ( _manifestFile.isFile() ) {
-		var _br = new java.io.BufferedReader(new java.io.FileReader(_manifestFile));
-		var _line;
-		while ( (_line = _br.readLine()) !== null ) {
-			_line = String(_line).trim();
-			if ( _line === "" ) continue;
-			var _parts = _line.split("|");
-			if ( _parts.length < 6 ) continue;
-			var _dLat = _parts[0];
-			var _lat = parseInt(_parts[1]);
-			var _dLon = _parts[2];
-			var _lon = parseInt(_parts[3]);
-			var _hmName = _parts[4];
-			var _tileId = _parts[5];
-			try {
-				print("BATCH_TILE_START:" + _tileId);
-				processSingleTile(_dLat, _lat, _dLon, _lon, _hmName);
-				print("BATCH_TILE_DONE:" + _tileId);
-			} catch (e) {
-				print("BATCH_TILE_ERR:" + _tileId + ":" + e);
-			}
+		if ( _batchTileId !== "" ) print("BATCH_TILE_DONE:" + _batchTileId);
+	} catch (_batchErr) {
+		if ( _batchTileId !== "" ) {
+			print("BATCH_TILE_ERR:" + _batchTileId + ":" + _batchErr);
+		} else {
+			throw _batchErr;
 		}
-		_br.close();
 	}
-} else {
-	processSingleTile(directionLatitude, latitude, directionLongitute, longitute, heightmapName);
 }
