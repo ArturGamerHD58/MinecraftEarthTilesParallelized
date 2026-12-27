@@ -52,6 +52,7 @@ if ( true ) {
 	var keepWorldPainterFiles = (arguments.length > 40) ? arguments[40] : "True";
 	var batchManifestPath = (arguments.length > 41) ? arguments[41] : "";
 	var bathymetryScaleMultiplier = (arguments.length > 42 && !isNaN(parseFloat(arguments[42])) && parseFloat(arguments[42]) > 0) ? parseFloat(arguments[42]) : 1.0;
+	var subTileSplitting = (arguments.length > 43) ? arguments[43] : "False";
 }
 
 // Shared immutable template caches (reused across tiles in persistent batch mode)
@@ -76,13 +77,63 @@ function _loadWorldCached(fullPath) {
 	}
 	return _wpWorldCache[fullPath];
 }
+var _subGrid = 1;
+var _subX = 0;
+var _subY = 0;
+var _cropX = 0;
+var _cropY = 0;
+var _subSize = scale;
+function _loadHeightMap(fullPath, optName) {
+	if ( _subGrid <= 1 ) {
+		return wp.getHeightMap().fromFile(fullPath).go();
+	}
+	var fullImg = javax.imageio.ImageIO.read(new java.io.File(fullPath));
+	var subRect = new java.awt.Rectangle(_cropX, _cropY, _subSize, _subSize);
+	var subRaster = fullImg.copyData(subRect).createTranslatedChild(0, 0);
+	var cm = fullImg.getColorModel();
+	var subImg = new java.awt.image.BufferedImage(cm, subRaster, cm.isAlphaPremultiplied(), null);
+	fullImg = null;
+	var nm = (optName && optName !== "") ? optName : "sub";
+	return org.pepsoft.worldpainter.heightMaps.BitmapHeightMap.build().withName(nm).withImage(subImg).now();
+}
+function _copyDirRecursive(srcDir, dstDir) {
+	if ( !srcDir.exists() ) return;
+	if ( !dstDir.exists() ) dstDir.mkdirs();
+	var entries = srcDir.listFiles();
+	if ( entries === null ) return;
+	for ( var ci = 0; ci < entries.length; ci++ ) {
+		var s = entries[ci];
+		var d = new java.io.File(dstDir, s.getName());
+		if ( s.isDirectory() ) {
+			_copyDirRecursive(s, d);
+		} else {
+			java.nio.file.Files.copy(s.toPath(), d.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+		}
+	}
+}
+function _deleteDirRecursive(dir) {
+	if ( !dir.exists() ) return;
+	var entries = dir.listFiles();
+	if ( entries !== null ) {
+		for ( var di = 0; di < entries.length; di++ ) {
+			if ( entries[di].isDirectory() ) {
+				_deleteDirRecursive(entries[di]);
+			} else {
+				try { entries[di]["delete"](); } catch (_e) {}
+			}
+		}
+	}
+	try { dir["delete"](); } catch (_e2) {}
+}
 function _scanGrayRange(fullPath) {
 	var f = new java.io.File(fullPath);
 	if (!f.isFile()) return { minR: 255, maxR: 0 };
 	var img = javax.imageio.ImageIO.read(f);
-	var w = img.getWidth();
-	var h = img.getHeight();
-	var rgb = img.getRGB(0, 0, w, h, null, 0, w);
+	var sx = (_subGrid > 1) ? _cropX : 0;
+	var sy = (_subGrid > 1) ? _cropY : 0;
+	var w = (_subGrid > 1) ? _subSize : img.getWidth();
+	var h = (_subGrid > 1) ? _subSize : img.getHeight();
+	var rgb = img.getRGB(sx, sy, w, h, null, 0, w);
 	var minR = 255;
 	var maxR = 0;
 	for (var i = 0; i < rgb.length; i++) {
@@ -95,9 +146,14 @@ function _scanGrayRange(fullPath) {
 }
 
 var _wpBatchEntries = [];
+var _wpBatchIdx = 0;
+var _wpQueueDir = null;
+var _wpWorkerTag = String(java.lang.System.nanoTime()) + "_" + Math.floor(Math.random() * 100000);
 if ( batchManifestPath && batchManifestPath !== "" ) {
 	var _manifestFile = new java.io.File(batchManifestPath);
-	if ( _manifestFile.isFile() ) {
+	if ( _manifestFile.isDirectory() ) {
+		_wpQueueDir = _manifestFile;
+	} else if ( _manifestFile.isFile() ) {
 		var _br = new java.io.BufferedReader(new java.io.FileReader(_manifestFile));
 		var _line;
 		while ( (_line = _br.readLine()) !== null ) {
@@ -113,10 +169,75 @@ if ( batchManifestPath && batchManifestPath !== "" ) {
 	_wpBatchEntries.push([directionLatitude, latitude, directionLongitute, longitute, heightmapName, ""]);
 }
 
+function _nextBatchEntry() {
+	if ( _wpQueueDir === null ) {
+		if ( _wpBatchIdx < _wpBatchEntries.length ) {
+			return _wpBatchEntries[_wpBatchIdx++];
+		}
+		return null;
+	}
+	var stopFlag = new java.io.File(_wpQueueDir, "_STOP.flag");
+	var doneFlag = new java.io.File(_wpQueueDir, "_DONE.flag");
+	while ( true ) {
+		if ( stopFlag.isFile() ) return null;
+		var files = _wpQueueDir.listFiles();
+		var jobFiles = [];
+		if ( files !== null ) {
+			for ( var fi = 0; fi < files.length; fi++ ) {
+				var fn = String(files[fi].getName());
+				if ( fn.length > 4 && fn.substring(fn.length - 4) === ".job" ) {
+					jobFiles.push(files[fi]);
+				}
+			}
+		}
+		jobFiles.sort(function(a, b) {
+			var na = String(a.getName()), nb = String(b.getName());
+			return na < nb ? -1 : (na > nb ? 1 : 0);
+		});
+		for ( var ji = 0; ji < jobFiles.length; ji++ ) {
+			var jf = jobFiles[ji];
+			var claimed = new java.io.File(_wpQueueDir, String(jf.getName()) + ".claimed_" + _wpWorkerTag);
+			if ( jf.renameTo(claimed) ) {
+				var lineStr = "";
+				try {
+					var qbr = new java.io.BufferedReader(new java.io.FileReader(claimed));
+					var ql = qbr.readLine();
+					if ( ql !== null ) lineStr = String(ql).trim();
+					qbr.close();
+				} catch (_qErr) {}
+				try { claimed["delete"](); } catch (_dErr) {}
+				if ( lineStr !== "" ) {
+					var qp = lineStr.split("|");
+					if ( qp.length >= 6 ) {
+						return [qp[0], parseInt(qp[1]), qp[2], parseInt(qp[3]), qp[4], qp[5]];
+					}
+				}
+			}
+		}
+		if ( doneFlag.isFile() ) {
+			// Final check in case a job landed right before _DONE.flag
+			var files2 = _wpQueueDir.listFiles();
+			var anyLeft = false;
+			if ( files2 !== null ) {
+				for ( var f2 = 0; f2 < files2.length; f2++ ) {
+					var fn2 = String(files2[f2].getName());
+					if ( fn2.length > 4 && fn2.substring(fn2.length - 4) === ".job" ) {
+						anyLeft = true;
+						break;
+					}
+				}
+			}
+			if ( !anyLeft ) return null;
+		} else {
+			try { java.lang.Thread.sleep(400); } catch (_sErr) { return null; }
+		}
+	}
+}
+
 var Myimage = null;
 var PixelColor = null;
-for ( var _bi = 0; _bi < _wpBatchEntries.length; _bi++ ) {
-	var _be = _wpBatchEntries[_bi];
+var _be;
+while ( (_be = _nextBatchEntry()) !== null ) {
 	directionLatitude = _be[0];
 	latitude = _be[1];
 	directionLongitute = _be[2];
@@ -164,6 +285,22 @@ if ( true ) {
 	shiftLongitute = shiftLongitute + (settingsMapOffset * scale * 360 / tilesPerMap);
 
 }
+
+	var _baseShiftLon = shiftLongitute;
+	var _baseShiftLat = shiftLatitude;
+	_subGrid = ( subTileSplitting === "True" && scale > 512 && (scale % 512) === 0 ) ? (scale / 512) : 1;
+	_subSize = ( _subGrid > 1 ) ? 512 : scale;
+	if ( _subGrid > 1 ) {
+		var _targetFinalDir = new java.io.File(path + 'wpscript/exports/' + heightmapName);
+		_deleteDirRecursive(_targetFinalDir);
+		new java.io.File(_targetFinalDir, 'region').mkdirs();
+	}
+	for ( _subY = 0; _subY < _subGrid; _subY++ ) {
+	for ( _subX = 0; _subX < _subGrid; _subX++ ) {
+		_cropX = _subX * 512;
+		_cropY = _subY * 512;
+		shiftLongitute = _baseShiftLon + _cropX;
+		shiftLatitude = _baseShiftLat + _cropY;
 
 	//variables
 if ( true ) {
@@ -516,8 +653,8 @@ if ( true ) {
 
 	var oceanTempImage = null;
 	var coralsImage = null;
-	var latitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_latitude.png').go();
-	var longitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_longitude.png').go();
+	var latitudeImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_latitude.png');
+	var longitudeImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_longitude.png');
 
 	var plainsLayer = _loadLayerCached(path+'wpscript/layer/temporary/plains.layer');
 	var desertLayer = _loadLayerCached(path+'wpscript/layer/temporary/desert.layer');
@@ -612,7 +749,7 @@ if ( true ) {
 		var amethystGeodesLayer = _loadLayerCached(path+'wpscript/schematics/amethyst_geodes.layer');
 	}
 
-	var bathymetryImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png').go();
+	var bathymetryImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png');
 	var road = null;
 	var waterImage = null;
 	var streamImage = null;
@@ -631,6 +768,7 @@ if ( true ) {
 if ( true ) {
 	
 	//load the correct platform Format from the existing *.world files for the heightmap import
+	var needsExtendedHeight = ( settingsLowerBuildLimit < -64 || settingsUpperBuildLimit > 320 || (tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 )) );
 	if ( settingsMapVersion === "1-12" ) {
 		var world2 = _loadWorldCached(path+'wpscript/1-12.world');
 		var platformMapFormat = world2.getPlatform();
@@ -640,11 +778,11 @@ if ( true ) {
 	} else if ( settingsMapVersion === "1-17" ) {
 		var world2 = _loadWorldCached(path+'wpscript/1-17.world');
 		var platformMapFormat = world2.getPlatform();
-	} else if ( settingsMapVersion === "1-18" && tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 ) ) {
-		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT)
+	} else if ( settingsMapVersion === "1-18" && needsExtendedHeight ) {
+		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has -64/2032+ extended block limit
 		var platformMapFormat = world2.getPlatform();
-	} else if ( settingsMapVersion === "1-19" || settingsMapVersion === "1-20" && tilesPerMap === 1 && ( verticalScale === 5 || verticalScale === 10 || verticalScale === 15 || verticalScale === 20 || verticalScale === 25 || verticalScale === 30 ) ) {
-		var world2 = _loadWorldCached(path+'wpscript/1-19-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT)
+	} else if ( (settingsMapVersion === "1-19" || settingsMapVersion === "1-20") && needsExtendedHeight ) {
+		var world2 = _loadWorldCached(path+'wpscript/1-19-ex.world'); //ex has -64/2032+ extended block limit
 		var platformMapFormat = world2.getPlatform();
 	} else if ( settingsMapVersion === "1-18" ) {
 		var world2 = _loadWorldCached(path+'wpscript/1-18.world'); //standard -64/320 block limit
@@ -657,7 +795,7 @@ if ( true ) {
 		var platformMapFormat = world2.getPlatform();
 	}
 	
-	var heightMap = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/heightmap/'+heightmapName+'.png').go();
+	var heightMap = _loadHeightMap(path+'image_exports/'+tile+'/heightmap/'+heightmapName+'.png', (_subGrid > 1) ? (heightmapName + '__sub_' + _subX + '_' + _subY) : heightmapName);
 	if ( verticalScale === 1000 ) {
 		var world = wp.createWorld()
 			.fromHeightMap(heightMap)
@@ -820,8 +958,8 @@ if ( true ) {
 		var world2 = _loadWorldCached(path+'wpscript/1-17.world');
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
-	} else if ( ( verticalScale === 30 || verticalScale === 25 || verticalScale === 20 || verticalScale === 15 || verticalScale === 10 || verticalScale === 5 ) && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) && tilesPerMap === 1) {
-		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has -64/2032 block limit (only usefull for 1 DPT and vertical scale larger 1:35)
+	} else if ( needsExtendedHeight && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
+		var world2 = _loadWorldCached(path+'wpscript/1-18-ex.world'); //ex has extended block limit
 		var gameType = world2.getGameType();
 		world.setGameType(gameType);
 	} else if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
@@ -862,9 +1000,9 @@ if ( true ) {
 	//set water level to 1 (or lower build limit) on land, so it is possible to have land below Y=62
 	Myimage = javax.imageio.ImageIO.read(new java.io.File(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png'));
 	var dimension = world.getDimension(0);
-	var imgW = Myimage.getWidth();
-	var imgH = Myimage.getHeight();
-	var bathyRgb = Myimage.getRGB(0, 0, imgW, imgH, null, 0, imgW);
+	var imgW = (_subGrid > 1) ? _subSize : Myimage.getWidth();
+	var imgH = (_subGrid > 1) ? _subSize : Myimage.getHeight();
+	var bathyRgb = Myimage.getRGB((_subGrid > 1) ? _cropX : 0, (_subGrid > 1) ? _cropY : 0, imgW, imgH, null, 0, imgW);
 	var isNewHeight = ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" );
 	var landWaterLevel = isNewHeight ? (settingsLowerBuildLimit + 1) : 1;
 	var minFloorY = settingsLowerBuildLimit + 1;
@@ -922,27 +1060,27 @@ if ( true ) {
 
 	// Lazy-load only the per-tile images actually needed by this tile's land/ocean & feature flags
 	if ( tileHasOcean ) {
-		oceanTempImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ocean_temp.png').go();
+		oceanTempImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_ocean_temp.png');
 		var coralStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_corals.png');
 		if ( coralStats.minR === 0 ) {
-			coralsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_corals.png').go();
+			coralsImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_corals.png');
 		}
 	}
 	if ( tileHasLand ) {
-		waterImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_water.png').go();
-		riverImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_river.png').go();
-		wetImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_wet.png').go();
-		landuse = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_landuse.png').go();
+		waterImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_water.png');
+		riverImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_river.png');
+		wetImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_wet.png');
+		landuse = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_landuse.png');
 		if ( settingsStreams === "True" ) {
-			streamImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_stream.png').go();
+			streamImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_stream.png');
 		}
 		if ( settingsHighways === "True" || settingsStreets === "True" || settingsSmallStreets === "True" || settingsQuarrys === "True" || settingsBorders === "True" ) {
-			road = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_road.png').go();
+			road = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_road.png');
 		}
 		if ( settingsBorders === "True" ) {
 			var borderStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_border.png');
 			if ( borderStats.minR < 255 ) {
-				borderImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_border.png').go();
+				borderImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_border.png');
 			}
 		}
 	}
@@ -1475,9 +1613,9 @@ if ( true ) {
 	var climateImage = null;
 	var ecoRegionImage = null;
 	if ( tileHasLand ) {
-		climateImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_climate.png').go();
+		climateImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_climate.png');
 		if ( biomeSource == "ecoregions" ) {
-			ecoRegionImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ecoregions.png').go();
+			ecoRegionImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_ecoregions.png');
 		}
 	}
 
@@ -3862,7 +4000,7 @@ if ( true ) {
 	//terrain
 if ( tileHasLand ) {
 	
-	var groundcoverImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_terrain_reduced_colors.png').go();
+	var groundcoverImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_terrain_reduced_colors.png');
 	
 	//load custom terrain
 	wp.applyHeightMap(groundcoverImage) 
@@ -4183,7 +4321,7 @@ if ( true ) {
 	var snowImage = null;
 	var snowStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_snow.png');
 	if ( snowStats.maxR >= 112 ) {
-	snowImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_snow.png').go();
+	snowImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_snow.png');
 		
 	wp.applyHeightMap(snowImage) 
 		.toWorld(world)
@@ -4688,7 +4826,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 	}
 
 
-	var spruceImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_pine.png').go();
+	var spruceImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_pine.png');
 	wp.applyHeightMap(spruceImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -4718,7 +4856,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 		.fromColour(127, 31, 0).toLevel(15)
 		.go();
 
-	var deciduousImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_deciduous.png').go();
+	var deciduousImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_deciduous.png');
 	wp.applyHeightMap(deciduousImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -4748,7 +4886,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 		.fromColour(127, 63, 0).toLevel(15)
 		.go();
 
-	var jungleImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_jungle.png').go();
+	var jungleImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_jungle.png');
 	wp.applyHeightMap(jungleImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -4800,7 +4938,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 		.fromLevels(240, 255).toLevel(15)
 		.go();
 
-	var mixedImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_mixed.png').go();
+	var mixedImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_mixed.png');
 
 	wp.applyHeightMap(mixedImage) 
 		.toWorld(world)
@@ -4973,7 +5111,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 
 	if ( settingsShrubs === "True" ) {
 		
-		var shrubsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_shrubs.png').go();
+		var shrubsImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_shrubs.png');
 		wp.applyHeightMap(shrubsImage) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -5069,7 +5207,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 	}
 
 		
-	var herbsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_herbs.png').go();
+	var herbsImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_herbs.png');
 	wp.applyHeightMap(herbsImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -5094,7 +5232,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 
 	if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
 		
-		var witherRoseImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_wither_rose.png').go();
+		var witherRoseImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_wither_rose.png');
 		wp.applyHeightMap(witherRoseImage) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -5114,7 +5252,7 @@ if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 if ( tileHasLand ) {
 	
 	if ( new java.io.File(path+'image_exports/'+tile+'/heightmap/'+tile+'_slope.png').isFile() ) {
-		var slope = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/heightmap/'+tile+'_slope.png').go();
+		var slope = _loadHeightMap(path+'image_exports/'+tile+'/heightmap/'+tile+'_slope.png');
 		wp.applyHeightMap(slope) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -5122,7 +5260,7 @@ if ( tileHasLand ) {
 			.fromLevels(20500, 65535).toTerrain(9) //mesa
 			.go();
 	} else {
-		var slope = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_slope.png').go();
+		var slope = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_slope.png');
 		wp.applyHeightMap(slope) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -5488,7 +5626,7 @@ if ( tileHasLand ) {
 	}
 
 	if ( settingsAerodrome === "True" ) {
-		var end_portal = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_aerodrome.png').go();
+		var end_portal = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_aerodrome.png');
 		wp.applyHeightMap(end_portal) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -5507,7 +5645,7 @@ if ( tileHasLand ) {
 
 	//easter egg
 	if ( scale  >  1023 && tilesPerMap === 1 ) {
-		var easter_eggs = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_easter_eggs.png').go();
+		var easter_eggs = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_easter_eggs.png');
 		wp.applyHeightMap(easter_eggs) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -6242,7 +6380,7 @@ if ( true ) {
 	//additional ores
 if ( settingsOres === "True" ) {
 
-	var clayImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_clay.png').go();
+	var clayImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_clay.png');
 
 	wp.applyHeightMap(clayImage) 
 		.toWorld(world)
@@ -6266,7 +6404,7 @@ if ( settingsOres === "True" ) {
 		.fromLevels(240, 255).toLevel(0)
 		.go();
 
-	var coalImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_coal.png').go();
+	var coalImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_coal.png');
 
 	wp.applyHeightMap(coalImage) 
 		.toWorld(world)
@@ -6290,7 +6428,7 @@ if ( settingsOres === "True" ) {
 		.fromLevels(240, 255).toLevel(0)
 		.go();
 
-	var diamondImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_diamond.png').go();
+	var diamondImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_diamond.png');
 
 	wp.applyHeightMap(diamondImage) 
 		.toWorld(world)
@@ -6338,7 +6476,7 @@ if ( settingsOres === "True" ) {
 			.go();
 	}
 		
-	var goldImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_gold.png').go();
+	var goldImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_gold.png');
 
 	wp.applyHeightMap(goldImage) 
 		.toWorld(world)
@@ -6386,7 +6524,7 @@ if ( settingsOres === "True" ) {
 			.go();
 	}
 		
-	var ironImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_iron.png').go();
+	var ironImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_iron.png');
 
 	wp.applyHeightMap(ironImage) 
 		.toWorld(world)
@@ -6435,7 +6573,7 @@ if ( settingsOres === "True" ) {
 	}
 
 	if ( ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) && settingsNetherite === "True" ) {
-		var netheriteImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_netherite.png').go();
+		var netheriteImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_netherite.png');
 
 		wp.applyHeightMap(netheriteImage) 
 			.toWorld(world)
@@ -6460,7 +6598,7 @@ if ( settingsOres === "True" ) {
 			.go();
 	}
 		
-	var quartzImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_quartz.png').go();
+	var quartzImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_quartz.png');
 
 	wp.applyHeightMap(quartzImage) 
 		.toWorld(world)
@@ -6484,7 +6622,7 @@ if ( settingsOres === "True" ) {
 		.fromLevels(240, 255).toLevel(0)
 		.go();
 		
-	var redstoneImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_redstone.png').go();
+	var redstoneImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_redstone.png');
 
 	wp.applyHeightMap(redstoneImage) 
 		.toWorld(world)
@@ -6534,7 +6672,7 @@ if ( settingsOres === "True" ) {
 		
 	if ( settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
 		
-		var copperImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_copper.png').go();
+		var copperImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_copper.png');
 
 		wp.applyHeightMap(copperImage) 
 			.toWorld(world)
@@ -6586,7 +6724,7 @@ if ( settingsOres === "True" ) {
 	
 	if ( mod_Create === "True" ) {
 		
-		var mod_Create_zincImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_zinc.png').go();
+		var mod_Create_zincImage = _loadHeightMap(path+'image_exports/'+tile+'/'+tile+'_zinc.png');
 		var mod_Create_zincDepositLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_deposit.layer');
 		var mod_Create_deepslateZincDepositLayer = _loadLayerCached(path+'wpscript/ores/mods/create_zinc_deposit_deepslate.layer');
 		
@@ -6683,25 +6821,74 @@ if ( true ) {
 
 	//last but not least, save the world (skip disk write when keepWorldPainterFiles is False)
 	if ( keepWorldPainterFiles !== "False" ) {
+		var _worldSaveName = (_subGrid > 1) ? (tile + '_sub_' + _subX + '_' + _subY) : tile;
 		wp.saveWorld(world)
-			.toFile(path+'wpscript/worldpainter_files/'+tile+'.world')
+			.toFile(path+'wpscript/worldpainter_files/'+_worldSaveName+'.world')
 			.go();
 
 		print("*.world file saved");
 	}
 
 	//and export the world
-	wp.exportWorld(world)
-		.toDirectory(path+'wpscript/exports')
-		.go();
+	if ( _subGrid > 1 ) {
+		var _subExpName = heightmapName + '__sub_' + _subX + '_' + _subY;
+		world.setName(_subExpName);
+		wp.exportWorld(world)
+			.toDirectory(path+'wpscript/exports')
+			.go();
+		world = null;
 
-	world = null;
-	if ( _wpBatchEntries.length > 1 ) {
+		var _subDir = new java.io.File(path + 'wpscript/exports/' + _subExpName);
+		var _finalDir = new java.io.File(path + 'wpscript/exports/' + heightmapName);
+		var _finalReg = new java.io.File(_finalDir, 'region');
+		if ( !_finalReg.exists() ) _finalReg.mkdirs();
+
+		var _subReg = new java.io.File(_subDir, 'region');
+		if ( _subReg.isDirectory() ) {
+			var _mcas = _subReg.listFiles();
+			if ( _mcas !== null ) {
+				for ( var _mi = 0; _mi < _mcas.length; _mi++ ) {
+					var _mf = _mcas[_mi];
+					if ( String(_mf.getName()).endsWith('.mca') ) {
+						java.nio.file.Files.move(_mf.toPath(), new java.io.File(_finalReg, _mf.getName()).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+					}
+				}
+			}
+		}
+
+		// Write metadata (datapacks, session.lock, level.dat) on the very last sub-tile so Resume never sees an incomplete tile
+		if ( _subX === _subGrid - 1 && _subY === _subGrid - 1 ) {
+			var _subDp = new java.io.File(_subDir, 'datapacks');
+			if ( _subDp.isDirectory() ) {
+				_copyDirRecursive(_subDp, new java.io.File(_finalDir, 'datapacks'));
+			}
+			var _subLock = new java.io.File(_subDir, 'session.lock');
+			if ( _subLock.isFile() ) {
+				java.nio.file.Files.copy(_subLock.toPath(), new java.io.File(_finalDir, 'session.lock').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+			}
+			var _subLvl = new java.io.File(_subDir, 'level.dat');
+			if ( _subLvl.isFile() ) {
+				java.nio.file.Files.copy(_subLvl.toPath(), new java.io.File(_finalDir, 'level.dat').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+			}
+		}
+		_deleteDirRecursive(_subDir);
 		java.lang.System.gc();
+		print("sub-tile exported (" + (_subY * _subGrid + _subX + 1) + "/" + (_subGrid * _subGrid) + ")");
+	} else {
+		wp.exportWorld(world)
+			.toDirectory(path+'wpscript/exports')
+			.go();
+
+		world = null;
+		if ( _wpQueueDir !== null || _wpBatchEntries.length > 1 ) {
+			java.lang.System.gc();
+		}
+		print("world exported");
 	}
-	print("world exported");
 
 }
+	} // end _subX
+	} // end _subY
 
 		if ( _batchTileId !== "" ) print("BATCH_TILE_DONE:" + _batchTileId);
 	} catch (_batchErr) {

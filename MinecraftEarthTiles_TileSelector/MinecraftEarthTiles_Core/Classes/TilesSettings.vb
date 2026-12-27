@@ -27,6 +27,7 @@
     Public MaxParallelQGIS As String
     Public MaxParallelWorldPainter As String
     Public ParallelWorldPainterGenerations As Boolean
+    Public subTileSplitting As Boolean
     Public cmdVisibility As Boolean
     Public cmdPause As Boolean
     Public continueGeneration As Boolean
@@ -65,6 +66,7 @@
         MaxParallelQGIS = "2"
         MaxParallelWorldPainter = "2"
         ParallelWorldPainterGenerations = False
+        subTileSplitting = False
         cmdVisibility = False
         cmdPause = False
         continueGeneration = False

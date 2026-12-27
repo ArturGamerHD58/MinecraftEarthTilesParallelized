@@ -532,6 +532,8 @@
                                         <ComboBoxItem Content="12"/>
                                         <ComboBoxItem Content="16"/>
                                     </ComboBox>
+                                    <CheckBox x:Name="chb_SubTileSplitting" Content="Split large tiles into 512x512 sub-tiles in WorldPainter *" IsChecked="False"/>
+                                    <TextBlock TextWrapping="Wrap" Foreground="Red" Text="* Only use in case of low RAM or excessive RAM usage (e.g. 2048+ blocks per tile). Splits each large tile into 512x512 regions internally to cut WorldPainter RAM usage."/>
                                     <CheckBox x:Name="chb_CmdVisibility" Content="Show cmd prompt during generation" IsChecked="False"/>
                                     <CheckBox x:Name="chb_CmdPause" Content="Pause cmd after each step *" IsChecked="False"/>
                                     <TextBlock TextWrapping="Wrap" Foreground="Red" Text="* Warning, this will not be a continuous generation. You have to close each cmd window manually."/>

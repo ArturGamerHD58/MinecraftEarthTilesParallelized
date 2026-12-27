@@ -571,6 +571,8 @@ Public Class SettingsWindow
             cbb_MaxParallelWorldPainter.Text = "2"
         End If
 
+        chb_SubTileSplitting.IsChecked = TilesSettings.subTileSplitting
+
         chb_keepPbfFiles.IsChecked = TilesSettings.keepPbfFile
         If WorldSettings.keepPbfFile IsNot Nothing Then
             chb_keepPbfFiles.IsChecked = WorldSettings.keepPbfFile
@@ -774,6 +776,7 @@ Public Class SettingsWindow
         LocalTilesSettings.MaxParallelQGIS = If(String.IsNullOrEmpty(cbb_MaxParallelQGIS.Text), "2", cbb_MaxParallelQGIS.Text)
         LocalTilesSettings.MaxParallelWorldPainter = If(String.IsNullOrEmpty(cbb_MaxParallelWorldPainter.Text), "2", cbb_MaxParallelWorldPainter.Text)
         LocalTilesSettings.ParallelWorldPainterGenerations = CBool(chb_ParallelWorldPainterGenerations.IsChecked)
+        LocalTilesSettings.subTileSplitting = CBool(chb_SubTileSplitting.IsChecked)
         LocalTilesSettings.keepPbfFile = CBool(chb_keepPbfFiles.IsChecked)
         LocalTilesSettings.reUsePbfFile = CBool(chb_reUsePbfFiles.IsChecked)
         LocalTilesSettings.keepOsmFiles = CBool(chb_keepOsmFiles.IsChecked)
