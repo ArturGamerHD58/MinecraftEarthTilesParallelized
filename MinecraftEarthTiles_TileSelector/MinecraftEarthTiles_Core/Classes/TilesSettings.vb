@@ -25,6 +25,7 @@
     Public minutor As Boolean
     Public NumberOfCores As String
     Public MaxParallelQGIS As String
+    Public MaxParallelWorldPainter As String
     Public ParallelWorldPainterGenerations As Boolean
     Public cmdVisibility As Boolean
     Public cmdPause As Boolean
@@ -62,6 +63,7 @@
         minutor = True
         NumberOfCores = "2"
         MaxParallelQGIS = "2"
+        MaxParallelWorldPainter = "2"
         ParallelWorldPainterGenerations = False
         cmdVisibility = False
         cmdPause = False

@@ -76,6 +76,23 @@ function _loadWorldCached(fullPath) {
 	}
 	return _wpWorldCache[fullPath];
 }
+function _scanGrayRange(fullPath) {
+	var f = new java.io.File(fullPath);
+	if (!f.isFile()) return { minR: 255, maxR: 0 };
+	var img = javax.imageio.ImageIO.read(f);
+	var w = img.getWidth();
+	var h = img.getHeight();
+	var rgb = img.getRGB(0, 0, w, h, null, 0, w);
+	var minR = 255;
+	var maxR = 0;
+	for (var i = 0; i < rgb.length; i++) {
+		var r = (rgb[i] >> 16) & 0xFF;
+		if (r < minR) minR = r;
+		if (r > maxR) maxR = r;
+		if (minR === 0 && maxR === 255) break;
+	}
+	return { minR: minR, maxR: maxR };
+}
 
 var _wpBatchEntries = [];
 if ( batchManifestPath && batchManifestPath !== "" ) {
@@ -497,8 +514,8 @@ if ( true ) {
 	var warmOceanLayer = _loadLayerCached(path+'wpscript/ocean/warm_ocean.layer');
 	var warmOceanLayerWithoutCoral = _loadLayerCached(path+'wpscript/ocean/warm_ocean_nocoral.layer');
 
-	var oceanTempImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ocean_temp.png').go();
-	var coralsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_corals.png').go();
+	var oceanTempImage = null;
+	var coralsImage = null;
 	var latitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_latitude.png').go();
 	var longitudeImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_longitude.png').go();
 
@@ -596,17 +613,15 @@ if ( true ) {
 	}
 
 	var bathymetryImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png').go();
-	
-	var road = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_road.png').go();
-	
-	var waterImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_water.png').go();
-	var streamImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_stream.png').go();
-	var riverImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_river.png').go();
-	var wetImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_wet.png').go();
-	
-	var landuse = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_landuse.png').go();
-
-	var borderImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_border.png').go();
+	var road = null;
+	var waterImage = null;
+	var streamImage = null;
+	var riverImage = null;
+	var wetImage = null;
+	var landuse = null;
+	var borderImage = null;
+	var tileHasLand = true;
+	var tileHasOcean = true;
 	
 	print("images imported");
 
@@ -847,25 +862,87 @@ if ( true ) {
 	//set water level to 1 (or lower build limit) on land, so it is possible to have land below Y=62
 	Myimage = javax.imageio.ImageIO.read(new java.io.File(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png'));
 	var dimension = world.getDimension(0);
-	var raster = Myimage.getRaster();
-	for(var x = 0; x < Myimage.getWidth(); x++ ) {
-		for(var y = 0; y < Myimage.getHeight(); y++ ) {
-			PixelColor = new java.awt.Color(Myimage.getRGB(x,y));
-			if ( PixelColor.getRed() === 255 ) {
-				if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-					dimension.setWaterLevelAt(x + shiftLongitute, y + shiftLatitude, settingsLowerBuildLimit + 1);
-				} else {
-					dimension.setWaterLevelAt(x + shiftLongitute, y + shiftLatitude, 1);
+	var imgW = Myimage.getWidth();
+	var imgH = Myimage.getHeight();
+	var bathyRgb = Myimage.getRGB(0, 0, imgW, imgH, null, 0, imgW);
+	var isNewHeight = ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" );
+	var landWaterLevel = isNewHeight ? (settingsLowerBuildLimit + 1) : 1;
+	var minFloorY = settingsLowerBuildLimit + 1;
+	tileHasLand = false;
+	tileHasOcean = false;
+	for ( var ty0 = 0; ty0 < imgH; ty0 += 128 ) {
+		var tyEnd = Math.min(ty0 + 128, imgH);
+		for ( var tx0 = 0; tx0 < imgW; tx0 += 128 ) {
+			var txEnd = Math.min(tx0 + 128, imgW);
+			var wx0 = tx0 + shiftLongitute;
+			var wy0 = ty0 + shiftLatitude;
+			var wpTile = dimension.getTile(wx0 >> 7, wy0 >> 7);
+			if ( wpTile !== null && (wx0 & 127) === 0 && (wy0 & 127) === 0 ) {
+				for ( var y = ty0; y < tyEnd; y++ ) {
+					var rowOff = y * imgW;
+					var ly = y - ty0;
+					for ( var x = tx0; x < txEnd; x++ ) {
+						var r = (bathyRgb[rowOff + x] >> 16) & 0xFF;
+						var lx = x - tx0;
+						if ( r === 255 ) {
+							tileHasLand = true;
+							wpTile.setWaterLevel(lx, ly, landWaterLevel);
+						} else {
+							tileHasOcean = true;
+							var oceanFloorY = (255 - Math.ceil((255 - r) * bathymetryScale)) - 193;
+							if ( oceanFloorY <= minFloorY ) oceanFloorY = minFloorY;
+							wpTile.setHeight(lx, ly, oceanFloorY);
+						}
+					}
 				}
 			} else {
-				var height = raster.getSample(x, y, 0);
-				var diff = Math.ceil(( 255 - height ) *  bathymetryScale);
-				var newHeight = 255 - diff;
-				var oceanFloorY = newHeight - 193;
-				if ( oceanFloorY <= settingsLowerBuildLimit + 1 ) {
-					oceanFloorY = settingsLowerBuildLimit + 1;
+				for ( var y = ty0; y < tyEnd; y++ ) {
+					var rowOff = y * imgW;
+					var wy = y + shiftLatitude;
+					for ( var x = tx0; x < txEnd; x++ ) {
+						var r = (bathyRgb[rowOff + x] >> 16) & 0xFF;
+						var wx = x + shiftLongitute;
+						if ( r === 255 ) {
+							tileHasLand = true;
+							dimension.setWaterLevelAt(wx, wy, landWaterLevel);
+						} else {
+							tileHasOcean = true;
+							var oceanFloorY = (255 - Math.ceil((255 - r) * bathymetryScale)) - 193;
+							if ( oceanFloorY <= minFloorY ) oceanFloorY = minFloorY;
+							dimension.setHeightAt(wx, wy, oceanFloorY);
+						}
+					}
 				}
-				dimension.setHeightAt(x + shiftLongitute, y + shiftLatitude, oceanFloorY);
+			}
+		}
+	}
+	bathyRgb = null;
+	Myimage = null;
+	PixelColor = null;
+
+	// Lazy-load only the per-tile images actually needed by this tile's land/ocean & feature flags
+	if ( tileHasOcean ) {
+		oceanTempImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ocean_temp.png').go();
+		var coralStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_corals.png');
+		if ( coralStats.minR === 0 ) {
+			coralsImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_corals.png').go();
+		}
+	}
+	if ( tileHasLand ) {
+		waterImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_water.png').go();
+		riverImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_river.png').go();
+		wetImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_wet.png').go();
+		landuse = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_landuse.png').go();
+		if ( settingsStreams === "True" ) {
+			streamImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_stream.png').go();
+		}
+		if ( settingsHighways === "True" || settingsStreets === "True" || settingsSmallStreets === "True" || settingsQuarrys === "True" || settingsBorders === "True" ) {
+			road = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_road.png').go();
+		}
+		if ( settingsBorders === "True" ) {
+			var borderStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_border.png');
+			if ( borderStats.minR < 255 ) {
+				borderImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_border.png').go();
 			}
 		}
 	}
@@ -1395,10 +1472,16 @@ if ( true ) {
 	//climate
 if ( true ) {
 	
-	var climateImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_climate.png').go();
-	var ecoRegionImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ecoregions.png').go();
+	var climateImage = null;
+	var ecoRegionImage = null;
+	if ( tileHasLand ) {
+		climateImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_climate.png').go();
+		if ( biomeSource == "ecoregions" ) {
+			ecoRegionImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_ecoregions.png').go();
+		}
+	}
 
-	if ( biomeSource == "koeppen" ) {
+	if ( tileHasLand && biomeSource == "koeppen" ) {
 		
 		//base biomes
 		wp.applyHeightMap(climateImage) 
@@ -1437,7 +1520,7 @@ if ( true ) {
 			.fromColour(255, 255, 255).toLevel(BIOME_BEACH) //Beach, gets later replaced by ocean 000000
 			.go();
 
-	} else if ( biomeSource == "ecoregions" ) {
+	} else if ( tileHasLand && biomeSource == "ecoregions" ) {
 	
    wp.applyHeightMap(ecoRegionImage)
     .toWorld(world)
@@ -3685,6 +3768,7 @@ if ( true ) {
 	}
 
 	//temporary layers for filtering mixed vegetation
+	if ( tileHasLand ) {
 	wp.applyHeightMap(climateImage)
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -3744,9 +3828,10 @@ if ( true ) {
 		.fromColour(0, 0, 255).toLevel(1) //Af - jungle 0000FF 
 		.fromColour(0, 120, 255).toLevel(1) //Am - jungle_edge 0078FF
 		.go();
+	}
 
 	//base oceans
-		
+	if ( tileHasOcean ) {
 	wp.applyHeightMap(bathymetryImage)
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -3768,13 +3853,14 @@ if ( true ) {
 		.applyToLayer(deepOceanLayer)
 		.fromLevels(0, 234).toLevel(15) //deepOceanLayer
 		.go();
+	}
 
 	print("biomes created");
 
 }
 
 	//terrain
-if ( true ) {
+if ( tileHasLand ) {
 	
 	var groundcoverImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_terrain_reduced_colors.png').go();
 	
@@ -3936,7 +4022,7 @@ if ( true ) {
 	//water
 if ( true ) {
 
-	if ( settingsRivers === "True" ) {
+	if ( tileHasLand && settingsRivers === "True" ) {
 		
 		//waterbodies
 		wp.applyHeightMap(waterImage) 
@@ -3974,6 +4060,7 @@ if ( true ) {
 	}
 
 	//swamp
+	if ( tileHasLand ) {
 	wp.applyHeightMap(wetImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -4076,7 +4163,7 @@ if ( true ) {
 		.go();
 
 	//stream
-	if ( settingsStreams === "True" ) {
+	if ( tileHasLand && settingsStreams === "True" ) {
 		wp.applyHeightMap(streamImage) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -4093,7 +4180,10 @@ if ( true ) {
 	}
 
 	//snow
-	var snowImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_snow.png').go();
+	var snowImage = null;
+	var snowStats = _scanGrayRange(path+'image_exports/'+tile+'/'+tile+'_snow.png');
+	if ( snowStats.maxR >= 112 ) {
+	snowImage = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/'+tile+'_snow.png').go();
 		
 	wp.applyHeightMap(snowImage) 
 		.toWorld(world)
@@ -4174,8 +4264,11 @@ if ( true ) {
 		.applyToLayer(biomesLayer)
 		.fromLevels(112, 255).toLevel(BIOME_FROZEN_PEAKS) //change biome to frozen peaks where snow is generated
 		.go();
+	}
+	} // end if (tileHasLand) in water block
 
 	//last, replace the under water terrain
+	if ( tileHasOcean ) {
 	wp.applyHeightMap(bathymetryImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -4253,6 +4346,7 @@ if ( true ) {
 		if ( settingsMapVersion === "1-16" || settingsMapVersion === "1-17" || settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
 			
 			//corals (biome = warm ocean)
+			if ( coralsImage !== null ) {
 			wp.applyHeightMap(coralsImage) 
 				.toWorld(world)
 				.shift(shiftLongitute, shiftLatitude)
@@ -4275,6 +4369,7 @@ if ( true ) {
 				.applyToLayer(oceanLayer)
 				.fromColour(0, 0, 0).toLevel(0)
 				.go();
+			}
 				
 			//cold ocean
 			wp.applyHeightMap(oceanTempImage) 
@@ -4434,6 +4529,7 @@ if ( true ) {
 			.go();
 
 		//corals (biome = warm ocean)
+		if ( coralsImage !== null ) {
 		wp.applyHeightMap(coralsImage) 
 			.toWorld(world)
 			.shift(shiftLongitute, shiftLatitude)
@@ -4449,6 +4545,7 @@ if ( true ) {
 			.applyToLayer(oceanLayer)
 			.fromColour(0, 0, 0).toLevel(0)
 			.go();
+		}
 			
 		//cold ocean
 		wp.applyHeightMap(oceanTempImage) 
@@ -4553,12 +4650,13 @@ if ( true ) {
 			.go();
 		
 	}
+	} // end if (tileHasOcean)
 	
 	print("water and rivers created");
 }
 
 	//vegetation
-if ( settingsVanillaPopulation === "False" ) {
+if ( tileHasLand && settingsVanillaPopulation === "False" ) {
 		
 	var plainsFilter = wp.createFilter()
 		.onlyOnLayer(plainsLayer)
@@ -5013,7 +5111,7 @@ if ( settingsVanillaPopulation === "False" ) {
 }
 
 	//steep mountains (after vegetation)
-if ( true ) {
+if ( tileHasLand ) {
 	
 	if ( new java.io.File(path+'image_exports/'+tile+'/heightmap/'+tile+'_slope.png').isFile() ) {
 		var slope = wp.getHeightMap().fromFile(path+'image_exports/'+tile+'/heightmap/'+tile+'_slope.png').go();
@@ -5084,7 +5182,7 @@ if ( true ) {
 }
 
 	//volcano
-if ( settingsVolcanos === "True" ) {
+if ( tileHasLand && settingsVolcanos === "True" ) {
 	
 	wp.applyHeightMap(landuse) 
 		.toWorld(world)
@@ -5129,7 +5227,7 @@ if ( settingsVolcanos === "True" ) {
 }
 
 	//landuse
-if ( true ) {
+if ( tileHasLand ) {
 	
 	//beach
 	wp.applyHeightMap(landuse) 
@@ -5399,14 +5497,6 @@ if ( true ) {
 			.go();
 	}
 
-	if ( settingsMobSpawner === "True" ) {			
-		wp.applyLayer(mobSpawnerLayer)
-			.toWorld(world)
-			.withFilter(waterFilter)
-			.toLevel(15)
-			.go();
-	}
-
 	if ( settingsAnimalSpawner === "True" ) {
 		wp.applyLayer(animalSpawnerLayer)
 			.toWorld(world)
@@ -5431,8 +5521,16 @@ if ( true ) {
 
 }
 
+if ( tileHasOcean && settingsMobSpawner === "True" ) {
+	wp.applyLayer(mobSpawnerLayer)
+		.toWorld(world)
+		.withFilter(waterFilter)
+		.toLevel(15)
+		.go();
+}
+
 	//borders
-if ( settingsBorders === "True" ) {
+if ( tileHasLand && settingsBorders === "True" && borderImage !== null ) {
 
 	wp.applyHeightMap(borderImage) 
 		.toWorld(world)
@@ -5514,7 +5612,7 @@ if ( settingsBorders === "True" ) {
 }
 
 	//adjust water depht on rivers and lakes
-if ( settingsRivers === "True" ) {
+if ( tileHasLand && settingsRivers === "True" ) {
 	
 	wp.applyHeightMap(waterImage) 
 		.toWorld(world)
@@ -5597,7 +5695,7 @@ if ( settingsRivers === "True" ) {
 		.go();
 }
 
-if ( settingsStreams === "True" ) {
+if ( tileHasLand && settingsStreams === "True" ) {
 	wp.applyHeightMap(streamImage) 
 		.toWorld(world)
 		.shift(shiftLongitute, shiftLatitude)
@@ -5607,7 +5705,7 @@ if ( settingsStreams === "True" ) {
 }
 
 	//remove temporary layers for filtering mixed vegetation
-if ( true ) {
+if ( tileHasLand ) {
 	
 	wp.applyHeightMap(climateImage)
 		.toWorld(world)
@@ -5673,7 +5771,7 @@ if ( true ) {
 }
 
 	//delete duplicate XdeepWater layers
-if ( true ) {
+if ( tileHasLand ) {
 			
 	wp.applyLayer(water1deep)
 		.toWorld(world)
@@ -5742,7 +5840,7 @@ if ( true ) {
 }
 
 	//roads
-if ( true ) {
+if ( tileHasLand ) {
 
 	if ( settingsHighways === "True" ) {
 		
@@ -6544,7 +6642,7 @@ if ( settingsOres === "True" ) {
 		
 }
 
-if ( true ) {
+if ( tileHasOcean ) {
 	
 	//last, replace the under water terrain
 	wp.applyHeightMap(bathymetryImage) 
@@ -6571,6 +6669,18 @@ if ( settingsVanillaPopulation === "True" && ( settingsMapVersion === "1-12" || 
 	//export
 if ( true ) {
 
+	// Release per-tile image buffers before peak memory of saveWorld/exportWorld
+	oceanTempImage = null; coralsImage = null; latitudeImage = null; longitudeImage = null;
+	bathymetryImage = null; road = null; waterImage = null; streamImage = null;
+	riverImage = null; wetImage = null; landuse = null; borderImage = null;
+	climateImage = null; ecoRegionImage = null; groundcoverImage = null; snowImage = null;
+	spruceImage = null; deciduousImage = null; jungleImage = null; mixedImage = null;
+	shrubsImage = null; herbsImage = null; witherRoseImage = null; slope = null;
+	end_portal = null; easter_eggs = null; clayImage = null; coalImage = null;
+	diamondImage = null; goldImage = null; ironImage = null; netheriteImage = null;
+	quartzImage = null; redstoneImage = null; copperImage = null; mod_Create_zincImage = null;
+	dimension = null;
+
 	//last but not least, save the world (skip disk write when keepWorldPainterFiles is False)
 	if ( keepWorldPainterFiles !== "False" ) {
 		wp.saveWorld(world)
@@ -6586,6 +6696,9 @@ if ( true ) {
 		.go();
 
 	world = null;
+	if ( _wpBatchEntries.length > 1 ) {
+		java.lang.System.gc();
+	}
 	print("world exported");
 
 }

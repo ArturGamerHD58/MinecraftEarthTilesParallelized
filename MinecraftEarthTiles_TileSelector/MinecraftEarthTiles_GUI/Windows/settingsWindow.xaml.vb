@@ -562,6 +562,15 @@ Public Class SettingsWindow
             chb_ParallelWorldPainterGenerations.IsChecked = WorldSettings.ParallelWorldPainterGenerations
         End If
 
+        Dim maxWpVal As Int32 = 2
+        If Not String.IsNullOrEmpty(TilesSettings.MaxParallelWorldPainter) AndAlso Int32.TryParse(TilesSettings.MaxParallelWorldPainter, maxWpVal) AndAlso maxWpVal >= 1 AndAlso maxWpVal <= 16 Then
+            cbb_MaxParallelWorldPainter.SelectedValue = maxWpVal.ToString()
+            cbb_MaxParallelWorldPainter.Text = maxWpVal.ToString()
+        Else
+            cbb_MaxParallelWorldPainter.SelectedValue = "2"
+            cbb_MaxParallelWorldPainter.Text = "2"
+        End If
+
         chb_keepPbfFiles.IsChecked = TilesSettings.keepPbfFile
         If WorldSettings.keepPbfFile IsNot Nothing Then
             chb_keepPbfFiles.IsChecked = WorldSettings.keepPbfFile
@@ -763,6 +772,7 @@ Public Class SettingsWindow
         LocalTilesSettings.Theme = ClassWorker.GetTilesSettings.Theme
         LocalTilesSettings.NumberOfCores = cbb_NumberOfCores.Text
         LocalTilesSettings.MaxParallelQGIS = If(String.IsNullOrEmpty(cbb_MaxParallelQGIS.Text), "2", cbb_MaxParallelQGIS.Text)
+        LocalTilesSettings.MaxParallelWorldPainter = If(String.IsNullOrEmpty(cbb_MaxParallelWorldPainter.Text), "2", cbb_MaxParallelWorldPainter.Text)
         LocalTilesSettings.ParallelWorldPainterGenerations = CBool(chb_ParallelWorldPainterGenerations.IsChecked)
         LocalTilesSettings.keepPbfFile = CBool(chb_keepPbfFiles.IsChecked)
         LocalTilesSettings.reUsePbfFile = CBool(chb_reUsePbfFiles.IsChecked)

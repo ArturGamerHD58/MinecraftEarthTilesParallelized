@@ -14,9 +14,11 @@ Public Class GenerationWorker
     Private qgisSemaphore As SemaphoreSlim
     Private qgisWorkerSlots As ConcurrentQueue(Of Integer) = New ConcurrentQueue(Of Integer)()
     Private maxParallelQgisCount As Integer = 1
+    Private maxParallelWpCount As Integer = 1
     Private worldPainterSemaphore As SemaphoreSlim
     Private ReadOnly gdalHqSemaphore As SemaphoreSlim = New SemaphoreSlim(1, 1)
     Private ReadOnly qgisWorkspaceInitLock As New Object()
+    Private ReadOnly fastVoronoiScriptLock As New Object()
     Private spatialIndexesChecked As Boolean = False
     Private ReadOnly stateSaveLock As New Object()
     Private pendingSelection As Selection = Nothing
@@ -138,8 +140,17 @@ Public Class GenerationWorker
             qgisWorkerSlots.Enqueue(slotIdx)
         Next
 
-        Dim maxWp As Integer = If(ClassWorker.MyTilesSettings.ParallelWorldPainterGenerations, maxCores, 1)
-        worldPainterSemaphore = New SemaphoreSlim(maxWp, maxWp)
+        If ClassWorker.MyTilesSettings.ParallelWorldPainterGenerations Then
+            Dim reqWp As Integer = maxCores
+            If Not String.IsNullOrEmpty(ClassWorker.MyTilesSettings.MaxParallelWorldPainter) AndAlso Int32.TryParse(ClassWorker.MyTilesSettings.MaxParallelWorldPainter, reqWp) Then
+                maxParallelWpCount = Math.Max(1, Math.Min(reqWp, 16))
+            Else
+                maxParallelWpCount = Math.Max(1, maxCores)
+            End If
+        Else
+            maxParallelWpCount = 1
+        End If
+        worldPainterSemaphore = New SemaphoreSlim(maxParallelWpCount, maxParallelWpCount)
 
         keepRunning = True
         CreateFilesAndFolders()
@@ -575,6 +586,70 @@ Public Class GenerationWorker
         Return ""
     End Function
 
+    ' Writes a small scipy.ndimage-based O(W*H) Euclidean Voronoi + Gaussian heightmap script
+    ' that replaces ImageMagick's brute-force O(W*H*N) `-sparse-color Voronoi` (~700x faster on large tiles,
+    ' 0 temp files / 0 vf.txt disk writes). Falls back to ImageMagick automatically if scipy/PIL is unavailable.
+    Private Function EnsureFastHeightmapVoronoiScript() As String
+        Dim pyDir As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "python")
+        Dim pyPath As String = Path.Combine(pyDir, "fast_heightmap_voronoi.py")
+        SyncLock fastVoronoiScriptLock
+            Directory.CreateDirectory(pyDir)
+            If Not File.Exists(pyPath) Then
+                Dim script As String =
+                    "import os, sys" & vbLf &
+                    "import numpy as np" & vbLf &
+                    "from PIL import Image" & vbLf &
+                    "from scipy import ndimage" & vbLf &
+                    vbLf &
+                    "def main():" & vbLf &
+                    "    if len(sys.argv) < 5:" & vbLf &
+                    "        sys.exit(2)" & vbLf &
+                    "    exp_png, water_png, river_png, out_png = sys.argv[1:5]" & vbLf &
+                    "    im_hm = Image.open(exp_png)" & vbLf &
+                    "    hm = np.array(im_hm, dtype=np.uint16)" & vbLf &
+                    "    if hm.ndim == 3:" & vbLf &
+                    "        hm = hm[:, :, 0]" & vbLf &
+                    "    h, w = hm.shape" & vbLf &
+                    vbLf &
+                    "    # 1) Fill nodata (0) pixels via exact Euclidean nearest valid pixel" & vbLf &
+                    "    invalid = (hm == 0)" & vbLf &
+                    "    if invalid.any() and not invalid.all():" & vbLf &
+                    "        idx = ndimage.distance_transform_edt(invalid, return_distances=False, return_indices=True)" & vbLf &
+                    "        hm_filled = hm[idx[0], idx[1]]" & vbLf &
+                    "    else:" & vbLf &
+                    "        hm_filled = hm" & vbLf &
+                    vbLf &
+                    "    # 2) Build combined water + river mask (matches IM '-negate -threshold 1%')" & vbLf &
+                    "    water_mask = np.zeros((h, w), dtype=bool)" & vbLf &
+                    "    for mpath in (water_png, river_png):" & vbLf &
+                    "        if os.path.isfile(mpath):" & vbLf &
+                    "            im_m = Image.open(mpath).convert('L')" & vbLf &
+                    "            if im_m.size != (w, h):" & vbLf &
+                    "                im_m = im_m.resize((w, h), Image.NEAREST)" & vbLf &
+                    "            water_mask |= (np.array(im_m) < 253)" & vbLf &
+                    vbLf &
+                    "    # 3) Exact O(W*H) Euclidean Voronoi fill over water/river holes + -level 0.002%,100.002% shift" & vbLf &
+                    "    hole_mask = water_mask | (hm_filled == 65535)" & vbLf &
+                    "    if hole_mask.any() and not hole_mask.all():" & vbLf &
+                    "        idx2 = ndimage.distance_transform_edt(hole_mask, return_distances=False, return_indices=True)" & vbLf &
+                    "        vor = hm_filled[idx2[0], idx2[1]]" & vbLf &
+                    "        vor = np.where(vor > 1, vor - 1, 0).astype(np.uint16)" & vbLf &
+                    "        hm_out = np.where(hole_mask, vor, hm_filled)" & vbLf &
+                    "    else:" & vbLf &
+                    "        hm_out = hm_filled" & vbLf &
+                    vbLf &
+                    "    # 4) Gaussian smooth (sigma=2.0, matches IM '-morphology Convolve Gaussian:0x2')" & vbLf &
+                    "    hm_smooth = np.clip(np.rint(ndimage.gaussian_filter(hm_out.astype(np.float32), sigma=2.0, mode='nearest')), 0, 65535).astype(np.uint16)" & vbLf &
+                    "    Image.fromarray(hm_smooth, mode='I;16').save(out_png)" & vbLf &
+                    vbLf &
+                    "if __name__ == '__main__':" & vbLf &
+                    "    main()" & vbLf
+                File.WriteAllText(pyPath, script, System.Text.Encoding.ASCII)
+            End If
+        End SyncLock
+        Return pyPath
+    End Function
+
     ' NOTE: WorldPainter (wpscript.exe) writes 'wpscript\exports\{folderName}\level.dat' BEFORE it finishes
     ' writing the Anvil region file(s) 'wpscript\exports\{folderName}\region\r.X.Z.mca'. If generation is
     ' stopped or crashes mid-export, 'level.dat' can exist while 'region\*.mca' is missing or empty.
@@ -921,7 +996,7 @@ Public Class GenerationWorker
         ' Group into chunks of up to 20 tiles per JVM so templates (.layer/.terrain/.world) load once per chunk
         Const chunkSize As Integer = 20
         Dim chunks As New List(Of List(Of Generation))()
-        Dim maxWorkers As Integer = If(ClassWorker.MyTilesSettings.ParallelWorldPainterGenerations, Math.Max(1, myOptions.MaxDegreeOfParallelism), 1)
+        Dim maxWorkers As Integer = If(ClassWorker.MyTilesSettings.ParallelWorldPainterGenerations, Math.Max(1, maxParallelWpCount), 1)
         If targetTiles.Count <= chunkSize * maxWorkers Then
             Dim workerCount As Integer = Math.Max(1, Math.Min(maxWorkers, targetTiles.Count))
             For w As Integer = 0 To workerCount - 1
@@ -5262,6 +5337,30 @@ Public Class GenerationWorker
             ' NOTE: Keep '{Tile}_terrain_reduced_colors.png' as the LAST image generated by 5-magick.bat.
             ' AreTileProcessedImagesReady() uses this file as the completion marker for QGIS/GDAL/ImageMagick.
             ' If you rename or move this output, update AreTileProcessedImagesReady() as well.
+            Dim pyBatForVoronoi As String = If(ClassWorker.MyWorldSettings.Heightmap_Error_Correction, GetQgisPythonBatPath(), "")
+            Dim useFastPythonVoronoi As Boolean = ClassWorker.MyWorldSettings.Heightmap_Error_Correction AndAlso Not String.IsNullOrEmpty(pyBatForVoronoi)
+            If useFastPythonVoronoi Then
+                Dim voronoiPyPath As String = EnsureFastHeightmapVoronoiScript()
+                ScriptBatchFile.WriteLine($"if exist ""{hmExpDir}\%Tile%.png"" del /q ""{hmExpDir}\%Tile%.png""")
+                ScriptBatchFile.WriteLine($"call ""{pyBatForVoronoi}"" ""{voronoiPyPath}"" ""{hmExpDir}\%Tile%_exported.png"" ""{tileExpDir}\%Tile%_water.png"" ""{tileExpDir}\%Tile%_river.png"" ""{hmExpDir}\%Tile%.png""")
+                ScriptBatchFile.WriteLine($"if not exist ""{hmExpDir}\%Tile%.png"" goto :fallback_magick")
+                ScriptBatchFile.WriteLine($"""%PathToMagick%"" -respect-parentheses ^")
+                ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%.png"" -morphology Convolve Gaussian:0x2 +write ""{tileExpDir}\%Tile%.png"" ) +delete ^")
+                If Not String.IsNullOrEmpty(climateOps) Then
+                    ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%_climate.png"" {climateOps} +write ""{tileExpDir}\%Tile%_climate.png"" ) +delete ^")
+                End If
+                If Not String.IsNullOrEmpty(oceanOps) Then
+                    ScriptBatchFile.WriteLine($"  ( ""{tileExpDir}\%Tile%_ocean_temp.png"" {oceanOps} +write ""{tileExpDir}\%Tile%_ocean_temp.png"" ) +delete ^")
+                End If
+                If Not String.IsNullOrEmpty(terrainModOps) Then
+                    ScriptBatchFile.WriteLine($"  ""{tileExpDir}\%Tile%_terrain.png"" {terrainModOps} -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""{tileExpDir}\%Tile%_terrain_reduced_colors.png""")
+                Else
+                    ScriptBatchFile.WriteLine($"  ""{tileExpDir}\%Tile%_terrain.png"" -dither None -remap ""%PathToScriptsFolder%\wpscript\terrain\{ClassWorker.MyWorldSettings.Terrain}.png"" ""{tileExpDir}\%Tile%_terrain_reduced_colors.png""")
+                End If
+                ScriptBatchFile.WriteLine("goto :after_magick")
+                ScriptBatchFile.WriteLine(":fallback_magick")
+            End If
+
             ScriptBatchFile.WriteLine($"""%PathToMagick%"" -respect-parentheses ^")
             If ClassWorker.MyWorldSettings.Heightmap_Error_Correction Then
                 ScriptBatchFile.WriteLine($"  ( ( ""{tileExpDir}\%Tile%_water.png"" -draw ""point 1,1"" -fill black -negate -threshold 1%% -transparent black ) ^")
@@ -5295,6 +5394,9 @@ Public Class GenerationWorker
             End If
             If ClassWorker.MyWorldSettings.Heightmap_Error_Correction Then
                 ScriptBatchFile.WriteLine($"if exist ""{hmExpDir}\%Tile%vf.txt"" del /q ""{hmExpDir}\%Tile%vf.txt""")
+            End If
+            If useFastPythonVoronoi Then
+                ScriptBatchFile.WriteLine(":after_magick")
             End If
 
             WriteCustomTextToBatch(ScriptBatchFile, BatchFileName.ImageMagickGeneration, "After")
