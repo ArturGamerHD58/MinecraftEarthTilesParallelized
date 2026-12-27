@@ -640,7 +640,7 @@ Public Class GenerationWorker
                     vbLf &
                     "    # 4) Gaussian smooth (sigma=2.0, matches IM '-morphology Convolve Gaussian:0x2')" & vbLf &
                     "    hm_smooth = np.clip(np.rint(ndimage.gaussian_filter(hm_out.astype(np.float32), sigma=2.0, mode='nearest')), 0, 65535).astype(np.uint16)" & vbLf &
-                    "    Image.fromarray(hm_smooth, mode='I;16').save(out_png)" & vbLf &
+                    "    Image.fromarray(hm_smooth).save(out_png)" & vbLf &
                     vbLf &
                     "if __name__ == '__main__':" & vbLf &
                     "    main()" & vbLf

@@ -104,49 +104,75 @@ Public Class GenerationWindow
         End If
     End Sub
 
+    Private Sub SafeRefreshTilesGrid()
+        Try
+            dgr_Tiles.CommitEdit()
+            dgr_Tiles.CancelEdit()
+            Dim editableView = TryCast(dgr_Tiles.Items, IEditableCollectionView)
+            If editableView IsNot Nothing AndAlso (editableView.IsAddingNew OrElse editableView.IsEditingItem) Then
+                Return
+            End If
+            dgr_Tiles.Items.Refresh()
+        Catch
+            ' Ignore transient WPF DataGrid edit/refresh races from parallel worker threads
+        End Try
+    End Sub
+
     Private Sub PropertyChanged(ByVal sender As Object, ByVal e As PropertyChangedEventArgs)
-        Select Case e.PropertyName
-            Case "LatestTile"
-                Dispatcher.Invoke(Sub()
-                                      If ClassWorker.GetTilesSettings.autoScroll = True Then
-                                          Dim items As List(Of Generation) = MyGenerationWorker.MyGeneration
-                                          For Each item In items
-                                              If item.TileName = MyGenerationWorker.LatestTile Then
-                                                  dgr_Tiles.SelectedItem = item
-                                                  dgr_Tiles.UpdateLayout()
-                                                  dgr_Tiles.ScrollIntoView(dgr_Tiles.SelectedItem)
-                                              End If
-                                          Next
-                                      End If
-                                  End Sub)
-            Case "LatestMessage"
-                Dispatcher.Invoke(Sub()
-                                      CalculateDuration()
-                                      dgr_Tiles.Items.Refresh()
-                                  End Sub)
-            Case "RefreshPreview"
-                Dispatcher.Invoke(Sub()
-                                      If preview_Windows IsNot Nothing Then
-                                          preview_Windows.refresh(MyGenerationWorker.RefreshPreview)
-                                      End If
-                                  End Sub)
-            Case "GenerationComplete"
-                If MyGenerationWorker.GenerationComplete = True Then
-                    If ClassWorker.GetTilesSettings.closeAfterFinish Then
-                        End
-                    Else
-                        Dispatcher.Invoke(Sub()
-                                              dgr_Tiles.Items.Refresh()
-                                              btn_Start.IsEnabled = True
-                                              mnu_Start.IsEnabled = True
-                                              btn_Stop.IsEnabled = False
-                                              Dim MessageBox As New MessageBoxWindow("Generation for '" & ClassWorker.GetWorldSettings.WorldName & "' completed")
-                                              MessageBox.ShowDialog()
-                                              Close()
-                                          End Sub)
+        Try
+            Select Case e.PropertyName
+                Case "LatestTile"
+                    Dispatcher.BeginInvoke(New Action(Sub()
+                                                          Try
+                                                              If ClassWorker.GetTilesSettings.autoScroll = True Then
+                                                                  Dim items As List(Of Generation) = MyGenerationWorker.MyGeneration
+                                                                  For Each item In items
+                                                                      If item.TileName = MyGenerationWorker.LatestTile Then
+                                                                          dgr_Tiles.SelectedItem = item
+                                                                          dgr_Tiles.UpdateLayout()
+                                                                          dgr_Tiles.ScrollIntoView(dgr_Tiles.SelectedItem)
+                                                                      End If
+                                                                  Next
+                                                              End If
+                                                          Catch
+                                                          End Try
+                                                      End Sub))
+                Case "LatestMessage"
+                    Dispatcher.BeginInvoke(New Action(Sub()
+                                                          Try
+                                                              CalculateDuration()
+                                                              SafeRefreshTilesGrid()
+                                                          Catch
+                                                          End Try
+                                                      End Sub))
+                Case "RefreshPreview"
+                    Dispatcher.BeginInvoke(New Action(Sub()
+                                                          Try
+                                                              If preview_Windows IsNot Nothing Then
+                                                                  preview_Windows.refresh(MyGenerationWorker.RefreshPreview)
+                                                              End If
+                                                          Catch
+                                                          End Try
+                                                      End Sub))
+                Case "GenerationComplete"
+                    If MyGenerationWorker.GenerationComplete = True Then
+                        If ClassWorker.GetTilesSettings.closeAfterFinish Then
+                            End
+                        Else
+                            Dispatcher.Invoke(Sub()
+                                                  SafeRefreshTilesGrid()
+                                                  btn_Start.IsEnabled = True
+                                                  mnu_Start.IsEnabled = True
+                                                  btn_Stop.IsEnabled = False
+                                                  Dim MessageBox As New MessageBoxWindow("Generation for '" & ClassWorker.GetWorldSettings.WorldName & "' completed")
+                                                  MessageBox.ShowDialog()
+                                                  Close()
+                                              End Sub)
+                        End If
                     End If
-                End If
-        End Select
+            End Select
+        Catch
+        End Try
     End Sub
 
 #Region "Menu"
