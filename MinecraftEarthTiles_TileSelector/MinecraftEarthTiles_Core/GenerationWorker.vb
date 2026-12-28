@@ -1008,9 +1008,17 @@ Public Class GenerationWorker
             .CancellationToken = cts.Token
         }
 
+        Dim tileLookup As New Dictionary(Of String, Generation)(StringComparer.OrdinalIgnoreCase)
+        For Each genItem In MyGeneration
+            If Not String.IsNullOrEmpty(genItem.TileName) AndAlso Not tileLookup.ContainsKey(genItem.TileName) Then
+                tileLookup(genItem.TileName) = genItem
+            End If
+        Next
+
         Parallel.For(0, workerCount, wpOpts,
             Sub(workerIdx)
                 If Not keepRunning Then Return
+                Dim workerNum As Integer = workerIdx + 1
                 Dim batchTag As String = $"wp_batch_{workerIdx}"
                 Dim batchDir As String = Path.Combine(scriptsDir, "batchfiles", batchTag)
                 Directory.CreateDirectory(batchDir)
@@ -1021,10 +1029,17 @@ Public Class GenerationWorker
                     bw.WriteLine($"""{ClassWorker.MyTilesSettings.PathToWorldPainterFolder}"" ""%PathToScriptsFolder%\wpscript.js"" ""{scriptsDir.Replace("\", "/")}/"" N 0 E 0 {ClassWorker.MyWorldSettings.BlocksPerTile} {ClassWorker.MyWorldSettings.TilesPerMap} {ClassWorker.MyWorldSettings.VerticalScale} {ClassWorker.MyWorldSettings.bordersBoolean} {ClassWorker.MyWorldSettings.stateBorders} {ClassWorker.MyWorldSettings.highways} {ClassWorker.MyWorldSettings.streets} {ClassWorker.MyWorldSettings.small_streets} {ClassWorker.MyWorldSettings.buildings} {ClassWorker.MyWorldSettings.ores} {ClassWorker.MyWorldSettings.netherite} {ClassWorker.MyWorldSettings.farms} {ClassWorker.MyWorldSettings.meadows} {ClassWorker.MyWorldSettings.quarrys} {ClassWorker.MyWorldSettings.aerodrome} {ClassWorker.MyWorldSettings.mobSpawner} {ClassWorker.MyWorldSettings.animalSpawner} {ClassWorker.MyWorldSettings.riversBoolean} {ClassWorker.MyWorldSettings.streams} {ClassWorker.MyWorldSettings.volcanos} {ClassWorker.MyWorldSettings.shrubs} {ClassWorker.MyWorldSettings.crops} {mapVersionShort} {ClassWorker.MyWorldSettings.mapOffset} ""{ClassWorker.MyWorldSettings.lowerBuildLimit}"" ""{ClassWorker.MyWorldSettings.upperBuildLimit}"" {ClassWorker.MyWorldSettings.vanillaPopulation} placeholder {newBiomeSource} {ClassWorker.MyWorldSettings.oreModifier} {ClassWorker.MyWorldSettings.mod_BOP} {ClassWorker.MyWorldSettings.mod_BYG} {ClassWorker.MyWorldSettings.mod_Terralith} {ClassWorker.MyWorldSettings.mod_WilliamWythers} {ClassWorker.MyWorldSettings.mod_Create} {ClassWorker.MyTilesSettings.keepWorldPainterFiles} ""{queueDir.Replace("\", "/")}"" {bathyMult} {ClassWorker.MyTilesSettings.subTileSplitting}")
                 End Using
 
+                Dim logFilePath As String = Path.Combine(scriptsDir, "logs", $"log-{batchTag}.txt")
+                Dim logStartPos As Long = 0
+                Try
+                    If File.Exists(logFilePath) Then logStartPos = New FileInfo(logFilePath).Length
+                Catch
+                End Try
+
                 Dim logBatPath As String = Path.Combine(batchDir, "6-log-wpscript-batch.bat")
                 Using lbw As New StreamWriter(logBatPath, False, System.Text.Encoding.ASCII)
                     lbw.WriteLine($"set PathToScriptsFolder={scriptsDir}")
-                    lbw.WriteLine($"CALL ""{batPath}"" >> ""{Path.Combine(scriptsDir, "logs", $"log-{batchTag}.txt")}"" 2>&1")
+                    lbw.WriteLine($"CALL ""{batPath}"" >> ""{logFilePath}"" 2>&1")
                 End Using
 
                 Dim proc As New Process()
@@ -1041,7 +1056,67 @@ Public Class GenerationWorker
                     processList.Add(proc)
                 End SyncLock
                 proc.Start()
-                proc.WaitForExit()
+
+                Dim pollLog As Action = Sub()
+                                            Try
+                                                If Not File.Exists(logFilePath) Then Return
+                                                Using fs As New FileStream(logFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+                                                    If fs.Length <= logStartPos Then Return
+                                                    fs.Seek(logStartPos, SeekOrigin.Begin)
+                                                    Using sr As New StreamReader(fs)
+                                                        Dim ln As String = sr.ReadLine()
+                                                        While ln IsNot Nothing
+                                                            Dim tLine As String = ln.Trim()
+                                                            If tLine.StartsWith("BATCH_TILE_START:") Then
+                                                                Dim tid As String = tLine.Substring("BATCH_TILE_START:".Length).Trim()
+                                                                Dim gt As Generation = Nothing
+                                                                If tileLookup.TryGetValue(tid, gt) Then
+                                                                    gt.Comment = $"WorldPainter (Worker {workerNum})"
+                                                                    LatestMessage = $"{tid}: {gt.Comment}"
+                                                                End If
+                                                            ElseIf tLine.StartsWith("BATCH_SUBTILE:") Then
+                                                                Dim rest As String = tLine.Substring("BATCH_SUBTILE:".Length).Trim()
+                                                                Dim sepIdx As Integer = rest.IndexOf(":"c)
+                                                                If sepIdx > 0 Then
+                                                                    Dim tid As String = rest.Substring(0, sepIdx).Trim()
+                                                                    Dim subProg As String = rest.Substring(sepIdx + 1).Trim()
+                                                                    Dim gt As Generation = Nothing
+                                                                    If tileLookup.TryGetValue(tid, gt) Then
+                                                                        gt.Comment = $"WorldPainter (Worker {workerNum} - sub-tile {subProg})"
+                                                                        LatestMessage = $"{tid}: {gt.Comment}"
+                                                                    End If
+                                                                End If
+                                                            ElseIf tLine.StartsWith("BATCH_TILE_DONE:") Then
+                                                                Dim tid As String = tLine.Substring("BATCH_TILE_DONE:".Length).Trim()
+                                                                Dim gt As Generation = Nothing
+                                                                If tileLookup.TryGetValue(tid, gt) Then
+                                                                    gt.Comment = $"WorldPainter finished (Worker {workerNum})"
+                                                                    LatestMessage = $"{tid}: {gt.Comment}"
+                                                                End If
+                                                            ElseIf tLine.StartsWith("BATCH_TILE_ERR:") Then
+                                                                Dim rest As String = tLine.Substring("BATCH_TILE_ERR:".Length).Trim()
+                                                                Dim sepIdx As Integer = rest.IndexOf(":"c)
+                                                                Dim tid As String = If(sepIdx > 0, rest.Substring(0, sepIdx).Trim(), rest)
+                                                                Dim gt As Generation = Nothing
+                                                                If tileLookup.TryGetValue(tid, gt) Then
+                                                                    gt.Comment = $"WorldPainter error (Worker {workerNum})"
+                                                                    LatestMessage = $"{tid}: {gt.Comment}"
+                                                                End If
+                                                            End If
+                                                            ln = sr.ReadLine()
+                                                        End While
+                                                        logStartPos = fs.Position
+                                                    End Using
+                                                End Using
+                                            Catch
+                                            End Try
+                                        End Sub
+
+                While Not proc.WaitForExit(1000)
+                    pollLog()
+                End While
+                pollLog()
+
                 SyncLock stateSaveLock
                     processList.Remove(proc)
                 End SyncLock
@@ -5843,7 +5918,7 @@ Public Class GenerationWorker
             ScriptBatchFile.WriteLine($"If Not exist ""%PathToScriptsFolder%\wpscript\exports\{ClassWorker.MyWorldSettings.WorldName}\datapacks\worldpainter.zip"" goto :skip_datapack")
             ScriptBatchFile.WriteLine($"If Not exist ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\datapacks"" mkdir ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\datapacks""")
             ScriptBatchFile.WriteLine($"copy /Y ""%PathToScriptsFolder%\wpscript\exports\{ClassWorker.MyWorldSettings.WorldName}\datapacks\worldpainter.zip"" ""{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\datapacks\worldpainter.zip""")
-            ScriptBatchFile.WriteLine($"powershell -NoProfile -Command ""Add-Type -AssemblyName System.IO.Compression.FileSystem; $p = '{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\datapacks\worldpainter.zip'; if (Test-Path -LiteralPath $p) {{ $z = [System.IO.Compression.ZipFile]::Open($p, 'Update'); try {{ $e = $z.GetEntry('pack.mcmeta'); if ($e) {{ $sr = New-Object System.IO.StreamReader($e.Open()); $txt = $sr.ReadToEnd(); $sr.Close(); $obj = $txt | ConvertFrom-Json; $obj.pack | Add-Member -NotePropertyName 'supported_formats' -NotePropertyValue @(8, 61) -Force; $json = $obj | ConvertTo-Json -Depth 10 -Compress; $e.Delete(); $ne = $z.CreateEntry('pack.mcmeta'); $sw = New-Object System.IO.StreamWriter($ne.Open(), (New-Object System.Text.UTF8Encoding($false))); $sw.Write($json); $sw.Close() }} }} finally {{ $z.Dispose() }} }}""")
+            ScriptBatchFile.WriteLine($"powershell -NoProfile -Command ""Add-Type -AssemblyName System.IO.Compression.FileSystem; $p = '{exportPath}\{ClassWorker.MyWorldSettings.WorldName}\datapacks\worldpainter.zip'; if (Test-Path -LiteralPath $p) {{ $z = [System.IO.Compression.ZipFile]::Open($p, 'Update'); try {{ $e = $z.GetEntry('pack.mcmeta'); if ($e) {{ $sr = New-Object System.IO.StreamReader($e.Open()); $txt = $sr.ReadToEnd(); $sr.Close(); $obj = $txt | ConvertFrom-Json; $obj.pack | Add-Member -NotePropertyName 'supported_formats' -NotePropertyValue @(8, 61) -Force; $json = $obj | ConvertTo-Json -Depth 10 -Compress; $e.Delete(); $ne = $z.CreateEntry('pack.mcmeta'); $sw = New-Object System.IO.StreamWriter($ne.Open(), (New-Object System.Text.UTF8Encoding($false))); $sw.Write($json); $sw.Close() }}; $de = $z.GetEntry('data/minecraft/dimension_type/overworld.json'); if ($de) {{ $sr2 = New-Object System.IO.StreamReader($de.Open()); $txt2 = $sr2.ReadToEnd(); $sr2.Close(); $d = $txt2 | ConvertFrom-Json; if ($d.monster_spawn_light_level -is [PSCustomObject] -and $d.monster_spawn_light_level.PSObject.Properties['value']) {{ $d.monster_spawn_light_level = 7 }}; if ($d.effects -is [string] -and $d.effects.StartsWith('#')) {{ $d.effects = $d.effects.Substring(1) }}; $json2 = $d | ConvertTo-Json -Depth 10 -Compress; $de.Delete(); $nde = $z.CreateEntry('data/minecraft/dimension_type/overworld.json'); $sw2 = New-Object System.IO.StreamWriter($nde.Open(), (New-Object System.Text.UTF8Encoding($false))); $sw2.Write($json2); $sw2.Close() }} }} finally {{ $z.Dispose() }} }}""")
             ScriptBatchFile.WriteLine(":skip_datapack")
 
             ScriptBatchFile.WriteLine("copy """ & ClassWorker.MyTilesSettings.PathToScriptsFolder & "\settings.xml"" """ & exportPath & "\" & ClassWorker.MyWorldSettings.WorldName & """")

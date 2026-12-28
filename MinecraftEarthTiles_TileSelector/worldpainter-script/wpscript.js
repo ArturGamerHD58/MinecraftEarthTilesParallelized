@@ -88,10 +88,12 @@ function _loadHeightMap(fullPath, optName) {
 		return wp.getHeightMap().fromFile(fullPath).go();
 	}
 	var fullImg = javax.imageio.ImageIO.read(new java.io.File(fullPath));
-	var subRect = new java.awt.Rectangle(_cropX, _cropY, _subSize, _subSize);
-	var subRaster = fullImg.copyData(subRect).createTranslatedChild(0, 0);
+	var subView = fullImg.getSubimage(_cropX, _cropY, _subSize, _subSize);
+	var subRaster = subView.getRaster().createCompatibleWritableRaster(_subSize, _subSize);
+	subView.copyData(subRaster);
 	var cm = fullImg.getColorModel();
 	var subImg = new java.awt.image.BufferedImage(cm, subRaster, cm.isAlphaPremultiplied(), null);
+	subView = null;
 	fullImg = null;
 	var nm = (optName && optName !== "") ? optName : "sub";
 	return org.pepsoft.worldpainter.heightMaps.BitmapHeightMap.build().withName(nm).withImage(subImg).now();
@@ -244,7 +246,7 @@ while ( (_be = _nextBatchEntry()) !== null ) {
 	longitute = _be[3];
 	heightmapName = _be[4];
 	var _batchTileId = _be[5];
-	if ( _batchTileId !== "" ) print("BATCH_TILE_START:" + _batchTileId);
+	if ( _batchTileId !== "" ) { print("BATCH_TILE_START:" + _batchTileId); java.lang.System.out.flush(); }
 	try {
 
 
@@ -301,6 +303,10 @@ if ( true ) {
 		_cropY = _subY * 512;
 		shiftLongitute = _baseShiftLon + _cropX;
 		shiftLatitude = _baseShiftLat + _cropY;
+		if ( _subGrid > 1 && _batchTileId !== "" ) {
+			print("BATCH_SUBTILE:" + _batchTileId + ":" + (_subY * _subGrid + _subX + 1) + "/" + (_subGrid * _subGrid));
+			java.lang.System.out.flush();
+		}
 
 	//variables
 if ( true ) {
@@ -6890,10 +6896,11 @@ if ( true ) {
 	} // end _subX
 	} // end _subY
 
-		if ( _batchTileId !== "" ) print("BATCH_TILE_DONE:" + _batchTileId);
+		if ( _batchTileId !== "" ) { print("BATCH_TILE_DONE:" + _batchTileId); java.lang.System.out.flush(); }
 	} catch (_batchErr) {
 		if ( _batchTileId !== "" ) {
 			print("BATCH_TILE_ERR:" + _batchTileId + ":" + _batchErr);
+			java.lang.System.out.flush();
 		} else {
 			throw _batchErr;
 		}
