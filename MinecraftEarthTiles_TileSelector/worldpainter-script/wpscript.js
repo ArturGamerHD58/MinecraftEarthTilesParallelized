@@ -83,20 +83,68 @@ var _subY = 0;
 var _cropX = 0;
 var _cropY = 0;
 var _subSize = scale;
+var _tileImgCache = {};
+function _readImageCached(fullPath) {
+	if ( _subGrid <= 1 ) {
+		return javax.imageio.ImageIO.read(new java.io.File(fullPath));
+	}
+	if ( !_tileImgCache.hasOwnProperty(fullPath) ) {
+		_tileImgCache[fullPath] = javax.imageio.ImageIO.read(new java.io.File(fullPath));
+	}
+	return _tileImgCache[fullPath];
+}
 function _loadHeightMap(fullPath, optName) {
 	if ( _subGrid <= 1 ) {
 		return wp.getHeightMap().fromFile(fullPath).go();
 	}
-	var fullImg = javax.imageio.ImageIO.read(new java.io.File(fullPath));
+	var fullImg = _readImageCached(fullPath);
 	var subView = fullImg.getSubimage(_cropX, _cropY, _subSize, _subSize);
 	var subRaster = subView.getRaster().createCompatibleWritableRaster(_subSize, _subSize);
 	subView.copyData(subRaster);
 	var cm = fullImg.getColorModel();
 	var subImg = new java.awt.image.BufferedImage(cm, subRaster, cm.isAlphaPremultiplied(), null);
 	subView = null;
-	fullImg = null;
 	var nm = (optName && optName !== "") ? optName : "sub";
 	return org.pepsoft.worldpainter.heightMaps.BitmapHeightMap.build().withName(nm).withImage(subImg).now();
+}
+function _scanMaxHeightSample(fullPath) {
+	var f = new java.io.File(fullPath);
+	if (!f.isFile()) return 65535;
+	var img = _readImageCached(fullPath);
+	var sx = (_subGrid > 1) ? _cropX : 0;
+	var sy = (_subGrid > 1) ? _cropY : 0;
+	var w = (_subGrid > 1) ? _subSize : img.getWidth();
+	var h = (_subGrid > 1) ? _subSize : img.getHeight();
+	var samples = img.getRaster().getSamples(sx, sy, w, h, 0, null);
+	var maxS = 0;
+	for (var i = 0; i < samples.length; i++) {
+		if (samples[i] > maxS) maxS = samples[i];
+	}
+	return maxS;
+}
+function _pickValidUpperLimit(platform, desiredUpper, maxCap) {
+	var target = Math.min(desiredUpper, maxCap);
+	if ( platform !== null ) {
+		var pMin = platform.minMaxHeight;
+		var pMax = platform.maxMaxHeight;
+		if ( target < pMin ) target = pMin;
+		if ( target > pMax ) target = pMax;
+		var allowed = platform.maxHeights;
+		if ( allowed !== null && allowed.length > 0 ) {
+			var best = allowed[allowed.length - 1];
+			for ( var ai = 0; ai < allowed.length; ai++ ) {
+				if ( allowed[ai] >= target && allowed[ai] < best ) {
+					best = allowed[ai];
+				}
+			}
+			return best;
+		}
+		var rounded = Math.ceil(target / 16) * 16;
+		if ( rounded < pMin ) rounded = pMin;
+		if ( rounded > pMax ) rounded = pMax;
+		return rounded;
+	}
+	return Math.ceil(target / 16) * 16;
 }
 function _copyDirRecursive(srcDir, dstDir) {
 	if ( !srcDir.exists() ) return;
@@ -130,7 +178,7 @@ function _deleteDirRecursive(dir) {
 function _scanGrayRange(fullPath) {
 	var f = new java.io.File(fullPath);
 	if (!f.isFile()) return { minR: 255, maxR: 0 };
-	var img = javax.imageio.ImageIO.read(f);
+	var img = _readImageCached(fullPath);
 	var sx = (_subGrid > 1) ? _cropX : 0;
 	var sy = (_subGrid > 1) ? _cropY : 0;
 	var w = (_subGrid > 1) ? _subSize : img.getWidth();
@@ -801,155 +849,55 @@ if ( true ) {
 		var platformMapFormat = world2.getPlatform();
 	}
 	
-	var heightMap = _loadHeightMap(path+'image_exports/'+tile+'/heightmap/'+heightmapName+'.png', (_subGrid > 1) ? (heightmapName + '__sub_' + _subX + '_' + _subY) : heightmapName);
-	if ( verticalScale === 1000 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(61, 71)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 500 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(60, 80)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 300 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(58, 91)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 200 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(56, 106)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 100 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(50, 150)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 75 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(47, 180)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 50 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 35 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(29, 315)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 35 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 30 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(24, 357)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 30 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 25 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(16, 416)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 25 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 20 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(4, 504)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 20 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 15 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(-15, 652)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 15 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 10 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(-53, 947)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 10 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 5 && ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(-168, 1832)
-			.withMapFormat(platformMapFormat)
-			.go();
-	} else if ( verticalScale === 5 ) {
-		var world = wp.createWorld()
-			.fromHeightMap(heightMap)
-			.shift(shiftLongitute, shiftLatitude)
-			.fromLevels(0, 65535).toLevels(39, 239)
-			.withMapFormat(platformMapFormat)
-			.go();
+	var _hmFullPath = path+'image_exports/'+tile+'/heightmap/'+heightmapName+'.png';
+	var heightMap = _loadHeightMap(_hmFullPath, (_subGrid > 1) ? (heightmapName + '__sub_' + _subX + '_' + _subY) : heightmapName);
+	var _isModernAnvil = ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" );
+	var _toLowY = 39;
+	var _toHighY = 239;
+	if ( verticalScale === 1000 ) { _toLowY = 61; _toHighY = 71; }
+	else if ( verticalScale === 500 ) { _toLowY = 60; _toHighY = 80; }
+	else if ( verticalScale === 300 ) { _toLowY = 58; _toHighY = 91; }
+	else if ( verticalScale === 200 ) { _toLowY = 56; _toHighY = 106; }
+	else if ( verticalScale === 100 ) { _toLowY = 50; _toHighY = 150; }
+	else if ( verticalScale === 75 ) { _toLowY = 47; _toHighY = 180; }
+	else if ( verticalScale === 50 ) { _toLowY = 39; _toHighY = 239; }
+	else if ( verticalScale === 35 && _isModernAnvil ) { _toLowY = 29; _toHighY = 315; }
+	else if ( verticalScale === 30 && _isModernAnvil ) { _toLowY = 24; _toHighY = 357; }
+	else if ( verticalScale === 25 && _isModernAnvil ) { _toLowY = 16; _toHighY = 416; }
+	else if ( verticalScale === 20 && _isModernAnvil ) { _toLowY = 4; _toHighY = 504; }
+	else if ( verticalScale === 15 && _isModernAnvil ) { _toLowY = -15; _toHighY = 652; }
+	else if ( verticalScale === 10 && _isModernAnvil ) { _toLowY = -53; _toHighY = 947; }
+	else if ( verticalScale === 5 && _isModernAnvil ) { _toLowY = -168; _toHighY = 1832; }
+
+	var _createOp = wp.createWorld()
+		.fromHeightMap(heightMap)
+		.shift(shiftLongitute, shiftLatitude)
+		.fromLevels(0, 65535).toLevels(_toLowY, _toHighY)
+		.withMapFormat(platformMapFormat);
+
+	if ( _isModernAnvil ) {
+		var _bathyPathPre = path+'image_exports/'+tile+'/'+tile+'_bathymetry.png';
+		var _bathyRangePre = _scanGrayRange(_bathyPathPre);
+		var _isPureOceanTile = (_bathyRangePre.maxR < 255);
+		var _desiredUpper;
+		if ( _isPureOceanTile ) {
+			// Pure ocean: water stops at Y=62, only +18 blocks of headroom needed (no trees/mountains)
+			_desiredUpper = 80;
+		} else {
+			var _maxSample = _scanMaxHeightSample(_hmFullPath);
+			var _maxTerrainY = Math.ceil(_toLowY + (_maxSample / 65535.0) * (_toHighY - _toLowY));
+			if ( _maxTerrainY < 62 ) _maxTerrainY = 62;
+			// Land: +64 blocks of headroom for tall trees, snow, volcanoes & structures
+			_desiredUpper = _maxTerrainY + 64;
+		}
+		var _tileUpperLimit = _pickValidUpperLimit(platformMapFormat, _desiredUpper, settingsUpperBuildLimit);
+		// Ensure SpawnTile still triggers worldpainter.zip datapack when global height is extended
+		if ( needsExtendedHeight && heightmapName !== tile && _tileUpperLimit === 320 && settingsLowerBuildLimit === -64 ) {
+			_tileUpperLimit = _pickValidUpperLimit(platformMapFormat, 384, settingsUpperBuildLimit);
+		}
+		_createOp = _createOp.withLowerBuildLimit(settingsLowerBuildLimit).withUpperBuildLimit(_tileUpperLimit);
 	}
+	var world = _createOp.go();
 
 	//load the correct GameTypes from the existing *.world files
 	if ( settingsMapVersion === "1-12" ) {
@@ -1004,7 +952,7 @@ if ( true ) {
 	bathymetryScale = bathymetryScale * bathymetryScaleMultiplier;
 
 	//set water level to 1 (or lower build limit) on land, so it is possible to have land below Y=62
-	Myimage = javax.imageio.ImageIO.read(new java.io.File(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png'));
+	Myimage = _readImageCached(path+'image_exports/'+tile+'/'+tile+'_bathymetry.png');
 	var dimension = world.getDimension(0);
 	var imgW = (_subGrid > 1) ? _subSize : Myimage.getWidth();
 	var imgH = (_subGrid > 1) ? _subSize : Myimage.getHeight();
@@ -6895,6 +6843,7 @@ if ( true ) {
 }
 	} // end _subX
 	} // end _subY
+	_tileImgCache = {};
 
 		if ( _batchTileId !== "" ) { print("BATCH_TILE_DONE:" + _batchTileId); java.lang.System.out.flush(); }
 	} catch (_batchErr) {
