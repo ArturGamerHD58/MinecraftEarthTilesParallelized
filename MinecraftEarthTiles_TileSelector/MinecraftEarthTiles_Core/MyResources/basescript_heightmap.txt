@@ -29,7 +29,15 @@
 	if not os.path.exists(exports_root):
 		os.makedirs(exports_root)
 
-	for cur_tile in target_tiles:
+	_qgis_total = len(target_tiles)
+	for _qgis_idx, cur_tile in enumerate(target_tiles, 1):
+		try:
+			_sf = globals().get('statusFile', locals().get('statusFile', ''))
+			if _sf:
+				with open(_sf, 'w') as _pf:
+					_pf.write('Heightmap|{}|{}|{}'.format(cur_tile, _qgis_idx, _qgis_total))
+		except Exception:
+			pass
 		latDir = cur_tile[0:1]
 		latNumber = float(cur_tile[1:3])
 		longDir = cur_tile[3:4]

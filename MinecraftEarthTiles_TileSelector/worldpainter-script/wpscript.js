@@ -115,10 +115,15 @@ function _scanMaxHeightSample(fullPath) {
 	var sy = (_subGrid > 1) ? _cropY : 0;
 	var w = (_subGrid > 1) ? _subSize : img.getWidth();
 	var h = (_subGrid > 1) ? _subSize : img.getHeight();
-	var samples = img.getRaster().getSamples(sx, sy, w, h, 0, null);
+	var raster = img.getRaster();
+	var rowBuf = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, w);
 	var maxS = 0;
-	for (var i = 0; i < samples.length; i++) {
-		if (samples[i] > maxS) maxS = samples[i];
+	for (var ry = 0; ry < h; ry++) {
+		raster.getSamples(sx, sy + ry, w, 1, 0, rowBuf);
+		for (var rx = 0; rx < w; rx++) {
+			var v = rowBuf[rx];
+			if (v > maxS) maxS = v;
+		}
 	}
 	return maxS;
 }
@@ -869,19 +874,15 @@ if ( true ) {
 	else if ( verticalScale === 10 && _isModernAnvil ) { _toLowY = -53; _toHighY = 947; }
 	else if ( verticalScale === 5 && _isModernAnvil ) { _toLowY = -168; _toHighY = 1832; }
 
-	var _createOp = wp.createWorld()
-		.fromHeightMap(heightMap)
-		.shift(shiftLongitute, shiftLatitude)
-		.fromLevels(0, 65535).toLevels(_toLowY, _toHighY)
-		.withMapFormat(platformMapFormat);
-
+	var _tileUpperLimit = settingsUpperBuildLimit;
+	var _exactTileUpper = settingsUpperBuildLimit;
 	if ( _isModernAnvil ) {
 		var _bathyPathPre = path+'image_exports/'+tile+'/'+tile+'_bathymetry.png';
 		var _bathyRangePre = _scanGrayRange(_bathyPathPre);
 		var _isPureOceanTile = (_bathyRangePre.maxR < 255);
 		var _desiredUpper;
 		if ( _isPureOceanTile ) {
-			// Pure ocean: water stops at Y=62, only +18 blocks of headroom needed (no trees/mountains)
+			// Pure ocean: water stops at Y=62, +18 blocks headroom -> Y=80 (exact multiple of 16!)
 			_desiredUpper = 80;
 		} else {
 			var _maxSample = _scanMaxHeightSample(_hmFullPath);
@@ -890,11 +891,21 @@ if ( true ) {
 			// Land: +64 blocks of headroom for tall trees, snow, volcanoes & structures
 			_desiredUpper = _maxTerrainY + 64;
 		}
-		var _tileUpperLimit = _pickValidUpperLimit(platformMapFormat, _desiredUpper, settingsUpperBuildLimit);
+		_exactTileUpper = Math.min(settingsUpperBuildLimit, Math.max(80, Math.ceil(_desiredUpper / 16) * 16));
+		_tileUpperLimit = _pickValidUpperLimit(platformMapFormat, _exactTileUpper, settingsUpperBuildLimit);
 		// Ensure SpawnTile still triggers worldpainter.zip datapack when global height is extended
-		if ( needsExtendedHeight && heightmapName !== tile && _tileUpperLimit === 320 && settingsLowerBuildLimit === -64 ) {
-			_tileUpperLimit = _pickValidUpperLimit(platformMapFormat, 384, settingsUpperBuildLimit);
+		if ( needsExtendedHeight && heightmapName !== tile && _exactTileUpper === 320 && settingsLowerBuildLimit === -64 ) {
+			_exactTileUpper = Math.min(settingsUpperBuildLimit, 384);
+			_tileUpperLimit = _pickValidUpperLimit(platformMapFormat, _exactTileUpper, settingsUpperBuildLimit);
 		}
+	}
+
+	var _createOp = wp.createWorld()
+		.fromHeightMap(heightMap)
+		.shift(shiftLongitute, shiftLatitude)
+		.fromLevels(0, 65535).toLevels(_toLowY, _toHighY)
+		.withMapFormat(platformMapFormat);
+	if ( _isModernAnvil ) {
 		_createOp = _createOp.withLowerBuildLimit(settingsLowerBuildLimit).withUpperBuildLimit(_tileUpperLimit);
 	}
 	var world = _createOp.go();
@@ -1046,9 +1057,11 @@ if ( true ) {
 		.go();
 
 	if ( settingsMapVersion === "1-18" || settingsMapVersion === "1-19" || settingsMapVersion === "1-20" ) {
-		var resizeWorld = org.pepsoft.worldpainter.util.WorldUtils.resizeWorld
-		var transform = org.pepsoft.worldpainter.HeightTransform.IDENTITY
-		resizeWorld(world, transform, settingsLowerBuildLimit, settingsUpperBuildLimit, true, null)
+		if ( world.getMinHeight() !== settingsLowerBuildLimit || world.getMaxHeight() !== _exactTileUpper ) {
+			var resizeWorld = org.pepsoft.worldpainter.util.WorldUtils.resizeWorld;
+			var transform = org.pepsoft.worldpainter.HeightTransform.IDENTITY;
+			resizeWorld(world, transform, settingsLowerBuildLimit, _exactTileUpper, true, null);
+		}
 	}
 
 	heightMap = null;
@@ -6847,9 +6860,13 @@ if ( true ) {
 
 		if ( _batchTileId !== "" ) { print("BATCH_TILE_DONE:" + _batchTileId); java.lang.System.out.flush(); }
 	} catch (_batchErr) {
+		_tileImgCache = {};
 		if ( _batchTileId !== "" ) {
 			print("BATCH_TILE_ERR:" + _batchTileId + ":" + _batchErr);
 			java.lang.System.out.flush();
+			if ( String(_batchErr).indexOf("forgot to invoke go()") >= 0 ) {
+				break;
+			}
 		} else {
 			throw _batchErr;
 		}

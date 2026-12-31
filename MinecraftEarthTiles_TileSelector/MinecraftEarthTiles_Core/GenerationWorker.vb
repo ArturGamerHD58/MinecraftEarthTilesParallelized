@@ -1114,6 +1114,19 @@ Public Class GenerationWorker
 
                 While Not proc.WaitForExit(1000)
                     pollLog()
+                    If Not keepRunning Then
+                        Try
+                            File.WriteAllText(Path.Combine(queueDir, "_STOP.flag"), "1", System.Text.Encoding.ASCII)
+                        Catch
+                        End Try
+                        Try
+                            Using tk As Process = Process.Start(New ProcessStartInfo("taskkill", $"/PID {proc.Id} /T /F") With {.CreateNoWindow = True, .UseShellExecute = False})
+                                If tk IsNot Nothing Then tk.WaitForExit(3000)
+                            End Using
+                        Catch
+                        End Try
+                        Exit While
+                    End If
                 End While
                 pollLog()
 
@@ -1401,13 +1414,20 @@ Public Class GenerationWorker
                 If bucket.Count = 0 OrElse Not keepRunning Then Return
 
                 Dim tileNames As List(Of String) = bucket.Select(Function(g) g.TileName).ToList()
+                Dim tileLookup As New Dictionary(Of String, Generation)(StringComparer.OrdinalIgnoreCase)
                 For Each t In bucket
-                    t.Comment = $"Creating images With QGIS (batch worker {slotId + 1})"
+                    tileLookup(t.TileName) = t
+                    t.Comment = $"Queued in QGIS worker {slotId + 1} ({bucket.Count} tiles)"
                     LatestMessage = t.TileName & ": " & t.Comment
                 Next
 
                 Dim workerQgisDir As String = PrepareIsolatedQgisWorkspace(slotId)
                 Dim batchTag As String = $"batch_worker_{slotId}"
+                Dim statusFilePath As String = Path.Combine(ClassWorker.MyTilesSettings.PathToScriptsFolder, "batchfiles", batchTag, "progress.txt")
+                Try
+                    If File.Exists(statusFilePath) Then File.Delete(statusFilePath)
+                Catch
+                End Try
                 WriteQgisBatchScripts(batchTag, tileNames, workerQgisDir, qgisExeName)
 
                 Dim proc As New Process()
@@ -1422,7 +1442,34 @@ Public Class GenerationWorker
                 proc.StartInfo = psi
                 processList.Add(proc)
                 proc.Start()
-                proc.WaitForExit()
+
+                Dim lastStatus As String = ""
+                Dim pollQgis As Action = Sub()
+                                             Try
+                                                 If Not File.Exists(statusFilePath) Then Return
+                                                 Dim content As String = File.ReadAllText(statusFilePath).Trim()
+                                                 If content = "" OrElse content = lastStatus Then Return
+                                                 lastStatus = content
+                                                 Dim parts() As String = content.Split("|"c)
+                                                 If parts.Length >= 4 Then
+                                                     Dim stage As String = parts(0)
+                                                     Dim curTile As String = parts(1)
+                                                     Dim idxStr As String = parts(2)
+                                                     Dim totalStr As String = parts(3)
+                                                     Dim gt As Generation = Nothing
+                                                     If tileLookup.TryGetValue(curTile, gt) Then
+                                                         gt.Comment = $"QGIS worker {slotId + 1}: {idxStr}/{totalStr} ({stage})"
+                                                         LatestMessage = $"{curTile}: {gt.Comment}"
+                                                     End If
+                                                 End If
+                                             Catch
+                                             End Try
+                                         End Sub
+
+                While Not proc.WaitForExit(1000)
+                    pollQgis()
+                End While
+                pollQgis()
                 processList.Remove(proc)
 
                 For Each t In bucket
@@ -1499,6 +1546,7 @@ Public Class GenerationWorker
             vbTab & "from PyQt5.QtCore import *" & Environment.NewLine &
             vbTab & Environment.NewLine &
             vbTab & "path = '" & scriptsDir.Replace("\", "/") & "/'" & Environment.NewLine &
+            vbTab & "statusFile = '" & Path.Combine(scriptsDir, "batchfiles", batchTag, "progress.txt").Replace("\", "/") & "'" & Environment.NewLine &
             vbTab & "tiles = " & tilesPyList & Environment.NewLine &
             vbTab & "tile = '" & tileNames(0) & "'" & Environment.NewLine &
             vbTab & "spawntile = '" & ClassWorker.MySelection.SpawnTile & "'" & Environment.NewLine &
